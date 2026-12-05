@@ -11,7 +11,7 @@
     transition: margin-left 0.2s ease;
   }
 
-  // The open panel OVERLAYS the page (Opera-GX popover style): it must not
+  // The open panel OVERLAYS the page (popover style): it must not
   // push the main content, so the page-level shift stays at strip width.
   // The panel itself lives inside the sidebar shadow host.
   html.browser-sidebar-open {

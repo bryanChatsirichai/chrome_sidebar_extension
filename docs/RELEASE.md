@@ -1,60 +1,58 @@
 # Publishing a release
 
-Users install from a ZIP attached to a [GitHub Release](https://github.com/bryanChatsirichai/chrome_operaGX_sidebar_extension/releases). CI builds that ZIP when a `v*` tag is pushed. `dist/` and ZIPs are never committed.
+Users install from a ZIP on [GitHub Releases](https://github.com/bryanChatsirichai/chrome_operaGX_sidebar_extension/releases). **Pushing a `v*` tag builds and publishes it**; `dist/` and ZIPs are never committed.
 
-## What CI does
-
-[`.github/workflows/release.yml`](../.github/workflows/release.yml) runs on every pushed tag matching `v*`:
-
-1. Checks out the tagged commit and **fails unless that commit is on `origin/main`**.
-2. Runs `npm ci`, `npm run typecheck`, `npm run build` on Node 20.
-3. Reads `version` from **`manifest.json`** and zips the contents of `dist/` (so `manifest.json` is at the ZIP root) as `browser-sidebar-v<version>.zip`.
-4. Creates or updates the GitHub Release for the tag, attaches the ZIP (`overwrite_files: true`), and generates release notes.
-
-There are no tests in the pipeline beyond the typecheck. Run the manual checklist in [IMPLEMENTATION.md: Debugging and testing](IMPLEMENTATION.md#12-debugging-and-testing) first.
-
-**The workflow does not check that the tag matches the manifest version.** A mismatch doesn't fail: you get release `v0.2.5` carrying `browser-sidebar-v0.2.4.zip`. Keeping them in step is on you. `package.json`'s `version` is not used by anything.
-
-## One-time setup
-
-- **Actions** enabled: **Settings → Actions → General → Allow all actions**. No secrets are needed; the workflow uses `GITHUB_TOKEN` with `contents: write`.
-- Import the tag ruleset so only the owner can push `v*` tags. See [GITHUB-RULES.md](GITHUB-RULES.md).
+> **Key points**
+> - **Bump `version` in `manifest.json` before tagging.** CI names the ZIP from the manifest and does **not** check it against the tag: tag `v0.2.8` with manifest `0.2.7` ships `browser-sidebar-v0.2.7.zip`. `package.json`'s version is unused.
+> - **The tagged commit must be on `main`**, or the workflow fails.
+> - **CI runs no tests**, only typecheck and build. Run the [manual checklist](IMPLEMENTATION.md#manual-test-checklist) first.
 
 ## Publish a new version
 
-1. On a branch, bump `"version"` in `manifest.json` (e.g. `0.2.5`), merge to `main` via PR.
-2. Tag the merged commit on `main` and push the tag:
+1. On a branch, bump `"version"` in `manifest.json` (e.g. `0.2.8`) and merge to `main` via PR.
+2. Tag the merged commit and push the tag:
    ```bash
    git checkout main && git pull
-   git tag v0.2.5
-   git push origin v0.2.5
+   git tag v0.2.8
+   git push origin v0.2.8
    ```
-3. Watch the **Build and release extension** run in the **Actions** tab (about a minute).
-4. Check [Releases](https://github.com/bryanChatsirichai/chrome_operaGX_sidebar_extension/releases) for `browser-sidebar-v0.2.5.zip`.
+3. Watch **Build and release extension** in the **Actions** tab (about a minute).
+4. Check [Releases](https://github.com/bryanChatsirichai/chrome_operaGX_sidebar_extension/releases) for `browser-sidebar-v0.2.8.zip`.
 
-Link users to `https://github.com/bryanChatsirichai/chrome_operaGX_sidebar_extension/releases/latest`. ZIP filenames are versioned, so there is no stable `/latest/download/<file>` URL.
+Link users to `…/releases/latest`. ZIP names are versioned, so there is no stable `/latest/download/<file>` URL.
+
+## What CI does
+
+[`.github/workflows/release.yml`](../.github/workflows/release.yml), on every pushed `v*` tag:
+
+1. Fails unless the tagged commit is on `origin/main`.
+2. `npm ci`, `npm run typecheck`, `npm run build` on Node 20.
+3. Zips the **contents** of `dist/` (so `manifest.json` is at the ZIP root) as `browser-sidebar-v<manifest version>.zip`.
+4. Creates or updates the Release for the tag, attaches the ZIP (overwriting an existing one), and generates release notes.
+
+**One-time setup:** allow Actions (**Settings → Actions → General**); no secrets are needed (`GITHUB_TOKEN` with `contents: write`). Import the tag ruleset so only the owner can push `v*` tags ([GITHUB-RULES.md](GITHUB-RULES.md)).
 
 ## Rebuilding an existing version
 
-Pushing to `main` does **not** rebuild anything, and **Re-run** in the Actions tab rebuilds the **old** tagged commit. To ship new commits, prefer a patch bump (`0.2.5` → `0.2.6`): no tag rewriting, and users can tell builds apart.
+Pushing to `main` rebuilds nothing, and **Re-run** in Actions rebuilds the **old** tagged commit. **Prefer a patch bump** (`0.2.8` → `0.2.9`): no tag rewriting, and users can tell builds apart.
 
-If you must keep the same version, move the tag (owner only; the tag ruleset blocks this for everyone else):
+To keep the same version, move the tag (owner only):
 
 ```bash
-git tag -d v0.2.5
-git push origin :refs/tags/v0.2.5
-git tag v0.2.5          # on the new commit on main
-git push origin v0.2.5
+git tag -d v0.2.8
+git push origin :refs/tags/v0.2.8
+git tag v0.2.8          # on the new commit on main
+git push origin v0.2.8
 ```
 
-The ZIP on the existing release is replaced. Anyone who already downloaded it has a different build under the same version number.
+The release ZIP is replaced, so earlier downloaders have a different build under the same version.
 
 ## Troubleshooting
 
 | Problem | Cause / fix |
 |---------|-------------|
-| Workflow didn't run | The tag must start with `v` and be pushed (`git push origin <tag>`); pushing commits alone doesn't trigger it |
+| Workflow didn't run | The tag must start with `v` and be pushed; pushing commits alone doesn't trigger it |
 | "Release tags must point to a commit on main" | Merge to `main` first, then tag the merged commit |
-| ZIP missing from the release | Typecheck or build failed; read the Actions log |
-| ZIP has the wrong version in its name | `manifest.json` wasn't bumped before tagging. Bump it and re-tag (see above) |
-| Tag push rejected | The tag ruleset allows only the owner to create/move/delete `v*` tags |
+| No ZIP on the release | Typecheck or build failed; read the Actions log |
+| ZIP has the wrong version | `manifest.json` wasn't bumped; bump it and move the tag |
+| Tag push rejected | Only the owner can create/move/delete `v*` tags |

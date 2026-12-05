@@ -1,178 +1,141 @@
 # browser-sidebar: Implementation Guide
 
-How the extension works, for engineers changing it. Read sections 1–3 for orientation, then the section for the area you're touching. Sections 8 (embed pipeline) and 10 (race conditions) explain most of the non-obvious code.
-
-**Contents**
+For engineers changing the extension. Read sections 1–3 first, then the section for the area you're touching. Most of the non-obvious code is explained in [6. Embed pipeline](#6-embed-pipeline) and [8. Race conditions](#8-race-conditions).
 
 1. [Overview](#1-overview)
-2. [Architecture](#2-architecture)
-3. [Source layout](#3-source-layout)
-4. [Permissions](#4-permissions)
-5. [Data model and storage](#5-data-model-and-storage)
-6. [Content-script UI](#6-content-script-ui)
-7. [User flows](#7-user-flows)
-8. [Embed pipeline](#8-embed-pipeline)
-9. [Message protocol](#9-message-protocol)
-10. [Concurrency and race conditions](#10-concurrency-and-race-conditions)
-11. [Limitations](#11-limitations)
-12. [Debugging and testing](#12-debugging-and-testing)
-13. [Extending the codebase](#13-extending-the-codebase)
-14. [Known issues and cleanup candidates](#14-known-issues-and-cleanup-candidates)
+2. [Rules you must not break](#2-rules-you-must-not-break)
+3. [Architecture](#3-architecture)
+4. [Data, storage and permissions](#4-data-storage-and-permissions)
+5. [Sidebar UI](#5-sidebar-ui)
+6. [Embed pipeline](#6-embed-pipeline)
+7. [Message protocol](#7-message-protocol)
+8. [Race conditions](#8-race-conditions)
+9. [Limitations](#9-limitations)
+10. [Extending the codebase](#10-extending-the-codebase)
+11. [Debugging and testing](#11-debugging-and-testing)
+12. [Known issues](#12-known-issues)
 
 ---
 
 ## 1. Overview
 
-browser-sidebar is a **Chrome Manifest V3 extension** that adds an Opera GX–style sidebar to normal web pages. It is **not** browser chrome: it injects UI into each page and shifts page content with CSS.
+A **Chrome Manifest V3 extension** that injects a sidebar into every `http(s)` page of a normal browser window:
 
-**What the user sees**
+- a **48px icon strip** on the left, which shifts the page right;
+- a **panel** (300–1000px, default 600) that **overlays** the page and shows the clicked pin in an `<iframe>`;
+- an **in-panel fallback** (**Open in new tab** / **Repair & retry**) when a site can't be embedded;
+- **inline settings**: theme, pins, panel width, reset.
 
-1. A **48px icon strip** on the left of every `http(s)` page in a normal browser window. The toolbar icon hides/shows it on all tabs.
-2. A **panel** (300–1000px, default 600) that **overlays the page** and shows the clicked pin in an `<iframe>`. It opens and closes with a width animation.
-3. If a page can't render in the panel, an **in-panel fallback view** offers **Open in new tab** and **Repair & retry**. Nothing opens automatically.
-4. **Inline settings** (gear icon): theme, pin add/edit/delete/reorder, panel width, reset to defaults.
-5. **Instant switching**: up to 4 recently used panel iframes stay mounted but hidden ("warm frames"); hovering a pin for 150ms preloads it.
-6. An **audio badge** on strip icons whose hidden frame is playing sound.
-
-### Why an iframe and not a native sidebar?
-
-Native browser sidebars render apps in **real top-level browsing contexts**, where `X-Frame-Options` / CSP `frame-ancestors` don't apply. Extensions can't create such a context beside the page; they can only inject into pages, open tabs/windows, and rewrite network traffic for hosts they have permission for. So the panel is an `<iframe>`, which is exactly the context sites like X, Instagram and Discord block. Most of the complexity in this repo exists to undo those blocks for pinned domains only, and to detect reliably when that fails (section 8).
+**Why an iframe?** Native browser sidebars use real top-level browsing contexts, where `X-Frame-Options` and CSP `frame-ancestors` don't apply. Extensions can't create one beside a page, so the panel is an iframe: exactly the context sites like X, Instagram and Discord block. **Most of this codebase exists to undo those blocks for pinned domains only, and to detect reliably when that fails.**
 
 ---
 
-## 2. Architecture
+## 2. Rules you must not break
+
+Each rule guards against a real failure. The linked section explains why.
+
+| Rule | Breaks if ignored |
+|------|-------------------|
+| Keep `main.tsx` as `content_scripts[0]` in the manifest | Toolbar re-injection loads the wrong script (§3) |
+| Send every content-side message through `browserSidebarSafeSendMessage` | One throw after an extension reload kills the sidebar (§5.9) |
+| Mirror any state read by a listener or timer into a ref (`panelOpenRef`, `pinsRef`, …) | Listeners read stale state |
+| Never reorder the warm-frame array; never hide frames with `display: none` | DOM moves reload the iframe; `display: none` freezes it (§5.5) |
+| Call `refreshFixedElementShift()` only on explicit state changes | Full sweeps on mutations fight site JS, e.g. on github.com (§5.3) |
+| Gate every subframe content script on a background `should*` origin check | It would act inside every iframe on the web (§3) |
+| Read the theme through `resolveThemeId` | Old values (`dark`, `gx-red`) render unstyled (§4) |
+| Keep partition repair rate-limited and user-visible | It wipes **all sites'** service workers and cache (§6, layer 4) |
+| Keep header stripping and cookie relaxation scoped to pinned domains | Both weaken site security browser-wide (§6) |
+| Bump `version` in `manifest.json`, not `package.json` | The release ZIP and Chrome read only the manifest ([RELEASE.md](RELEASE.md)) |
+
+---
+
+## 3. Architecture
 
 ```mermaid
 flowchart TB
-  subgraph pages [Top-level frame of every http/https tab]
-    MAIN[content/main.tsx]
-    SA[SidebarApp.tsx + components]
-    SU[content/sidebarUtils.ts]
-    FS[content/fixedShift.ts]
-    RG[content/runtimeGuard.ts]
-    KI[content/keyboardIsolation.ts]
-    MAIN --> SA
-    MAIN --> SU
-    MAIN --> KI
-    SA --> SU
-    SA --> FS
-    SA --> RG
+  subgraph pages [Top frame of every http/https tab]
+    MAIN[content/main.tsx] --> SA[SidebarApp.tsx + components]
+    SA --> SU[sidebarUtils.ts]
+    SA --> FS[fixedShift.ts]
+    SA --> RG[runtimeGuard.ts]
+    MAIN --> KI[keyboardIsolation.ts]
   end
-
-  subgraph frames [Every subframe: all_frames content scripts]
-    FSG[frameScrollGuard.ts<br/>scroll isolation]
-    FD[frameDiagnostics.ts<br/>boot signal + SW partition cleanup]
-    FA[frameAudio.ts<br/>audible state]
+  subgraph frames [Every subframe]
+    FSG[frameScrollGuard.ts]
+    FD[frameDiagnostics.ts]
+    FA[frameAudio.ts]
   end
-
   subgraph sw [background.ts service worker]
-    BG[Message router + webRequest observers]
-    ST[lib/storage.ts]
-    EB[lib/embed-bypass.ts]
-    CA[lib/cookie-auth.ts]
+    BG[Message router + webRequest observers] --> EB[lib/embed-bypass.ts]
+    BG --> CA[lib/cookie-auth.ts]
+    BG --> ST[lib/storage.ts]
   end
-
-  subgraph options [Options page]
-    POP[popup/PopupApp.tsx]
-  end
+  POP[Options page: popup/PopupApp.tsx]
 
   MAIN -->|shouldMountSidebar| BG
-  SA -->|ensureEmbedRules / repairEmbedPartition / broadcastPinsUpdated …| BG
-  BG --> EB
-  BG --> CA
-  BG --> ST
-  FSG -->|shouldGuardScroll| BG
-  FD -->|shouldManageServiceWorkers / panelFrameBooted| BG
-  FA -->|shouldReportAudio| BG
+  SA <-->|messages, section 7| BG
+  FSG & FD & FA -->|should* origin checks| BG
+  FD -->|panelFrameBooted| BG
   FA -.->|window.postMessage| SA
-  BG -->|pinsUpdated / setSidebarHidden / pageZoomChanged| SA
-  BG -->|embedSubFrameFailed / panelFrameBooted / netLog| SA
   POP -->|getStorageData / broadcastPinsUpdated / resetStorage| BG
 ```
 
-`lib/types.ts`, `lib/defaults.ts`, `lib/themes.ts` and `lib/pin-utils.ts` are shared by all contexts.
+**Stack:** TypeScript (strict), React 19, SCSS, Vite 5 + `@crxjs/vite-plugin` (bundles every entry `manifest.json` references). The sidebar renders inside a **closed shadow root** with its stylesheet inlined (`?inline`). Vite keeps class names unscoped (`generateScopedName: '[local]'`) so the shadow-DOM markup matches the SCSS selectors.
 
-**Stack:** TypeScript (strict), React 19, SCSS, Vite 5 + `@crxjs/vite-plugin` (which reads `manifest.json` and bundles every entry it references). The content script mounts its React tree inside a **closed shadow root**, and its stylesheet is inlined with `?inline`. Vite keeps CSS class names unscoped (`generateScopedName: '[local]'`) so the shadow-DOM markup matches the SCSS selectors.
-
-**Build:** `npm run build` writes `dist/`, which you load unpacked at `chrome://extensions`. `npm run dev` rebuilds on change; `npm run typecheck` runs `tsc --noEmit`.
-
----
-
-## 3. Source layout
+### Source layout
 
 | Path | Role |
 |------|------|
-| `manifest.json` | MV3 config: 4 content-script entries (below), service worker, `options_ui`. **Source of truth for the version** |
-| `src/background.ts` | Service worker: message router, embed-support sync (DNR rules + cookies), toolbar toggle, zoom relay, partition repair, `webRequest` observers (debug trace + failure forwarding) |
-| **Content script (top frame)** | |
-| `src/content/main.tsx` | Entry: asks `shouldMountSidebar`, injects page-shift CSS, creates `#browser-sidebar-host` + closed shadow root, mounts React |
-| `src/content/SidebarApp.tsx` | Root component holding all sidebar state: panel lifecycle, warm frames, embed verification, pin CRUD, theme, resize, zoom, audio badges, message handling |
-| `src/content/components/IconStrip.tsx` | Pin buttons, audio badge, gear; hover/press preload hooks; drag-to-reorder |
-| `src/content/components/AppPanel.tsx` | Panel header, loading view, one iframe per warm frame, fallback view, resize handle, close animation |
-| `src/content/components/SettingsPanel.tsx` | Inline settings UI: theme grid, pin list, current-page card, add/edit form, width slider, reset (form state owned by `SidebarApp`) |
-| `src/content/sidebarUtils.ts` | Host-page side: page-shift stylesheet, `<html>` layout classes, CSS variables, zoom compensation, initial storage load |
-| `src/content/fixedShift.ts` | Shifts viewport-anchored page elements (fixed / ICB-absolute) right of the strip |
-| `src/content/keyboardIsolation.ts` | Stops host-page shortcuts from swallowing sidebar form input |
+| `manifest.json` | MV3 config. **Source of truth for the version** |
+| `src/background.ts` | Service worker: message router, embed-support sync, toolbar toggle, zoom relay, partition repair, `webRequest` observers |
+| **Top-frame content script** | |
+| `src/content/main.tsx` | Entry: mount check, page-shift CSS, `#browser-sidebar-host` + closed shadow root, React mount |
+| `src/content/SidebarApp.tsx` | Root component; owns all sidebar state (panel, warm frames, verification, pins, theme, resize, zoom, audio) |
+| `src/content/components/` | `IconStrip`, `AppPanel`, `SettingsPanel` (presentational; form state lives in `SidebarApp`) |
+| `src/content/sidebarUtils.ts` | Host-page side: layout classes, CSS variables, zoom compensation, initial storage load |
+| `src/content/fixedShift.ts` | Moves viewport-anchored page elements clear of the strip |
+| `src/content/keyboardIsolation.ts` | Stops page shortcuts from swallowing sidebar input |
 | `src/content/runtimeGuard.ts` | Extension-context invalidation guards |
-| `src/content/sidebar.module.scss` | Shadow-DOM styles and theme tokens (`[data-theme]` blocks) |
-| `src/content/page-shift.module.scss` | Global host-page styles: `html` margin, `--browser-sidebar-shift`, transitions |
-| **Content scripts (every subframe)** | |
-| `src/content/frameScrollGuard.ts` | Pinned-origin frames get `overscroll-behavior: contain` |
-| `src/content/frameDiagnostics.ts` | Pinned-origin frames: boot signal (`panelFrameBooted`) + partitioned-SW cleanup. All frames: DEBUG diagnostics |
-| `src/content/frameAudio.ts` | Pinned-origin direct children of the top frame: `postMessage` to the parent when `<audio>`/`<video>` becomes audible or silent |
-| **Shared library** | |
-| `src/lib/types.ts` | `Pin`, `Settings`, `StorageData`, `PinFormState`, `FrameAudioMessage` |
-| `src/lib/defaults.ts` | `BROWSER_SIDEBAR_DEFAULTS` (layout limits, load timeout, default pins/settings), `browserSidebarClamp`, `browserSidebarGetDefaultStorageData` |
-| `src/lib/themes.ts` | `THEME_PRESETS` (ids + names), `DEFAULT_THEME_ID`, `resolveThemeId` |
-| `src/lib/storage.ts` | `chrome.storage.sync` read/write helpers, first-install seeding, reset |
-| `src/lib/pin-utils.ts` | `resolveIconUrl`, `parsePinUrl`, `getUrlOrigin`, `computePinUrlSignature`, `getCurrentPagePinDefaults`, `reindexPins` |
-| `src/lib/embed-bypass.ts` | Syncs the two `declarativeNetRequest` session rules (section 8, layers 1–2) |
-| `src/lib/cookie-auth.ts` | SameSite cookie relaxation + `cookies.onChanged` watcher (section 8, layer 3) |
+| `src/content/sidebar.module.scss` | Shadow-DOM styles and theme tokens |
+| `src/content/page-shift.module.scss` | Global page styles: `html` margin, `--browser-sidebar-shift`, transitions |
+| **Subframe content scripts** | |
+| `src/content/frameScrollGuard.ts` | Scroll isolation for pinned embeds |
+| `src/content/frameDiagnostics.ts` | Boot signal, partitioned-SW cleanup, DEBUG diagnostics |
+| `src/content/frameAudio.ts` | Reports audible/silent to the parent for the audio badge |
+| **Shared library** (`src/lib/`) | |
+| `types.ts`, `defaults.ts`, `themes.ts` | Types, layout limits + default pins/settings, theme ids |
+| `storage.ts` | `chrome.storage.sync` helpers, first-install seeding, reset |
+| `pin-utils.ts` | URL parsing, icon resolution, pin signature, current-page defaults, `reindexPins` |
+| `embed-bypass.ts`, `cookie-auth.ts` | Embed pipeline layers 1–3 (§6) |
 | **Other** | |
-| `src/popup/*` | Full-page options page (`options_ui`, opens in a tab). Despite the folder name there is **no toolbar popup**: the toolbar icon toggles the sidebar |
-| `icons/apps/*` | Default pin SVG icons (web-accessible so the content script can load them) |
-| `tests/e2e/*` | Ad-hoc Playwright scripts, see [Section 12](#e2e-scripts) |
-| `.github/workflows/release.yml` | Builds and publishes the release ZIP on `v*` tags ([RELEASE.md](RELEASE.md)) |
-| `.github/workflows/pr-review.yml` | Calls an external reusable workflow (`bryanChatsirichai/github_agentic_pr_reviewer`) to post LLM reviews on same-repo PRs |
+| `src/popup/*` | Full-page **options page** (`options_ui`). Despite the name there is no toolbar popup: the toolbar icon toggles the sidebar |
+| `icons/icon{16,32,48,128}.png` | Extension and toolbar icons |
+| `icons/apps/*` | Pin SVGs, web-accessible so the content script can load them |
+| `tests/e2e/*` | Ad-hoc Playwright scripts (§11) |
+| `.github/workflows/` | `release.yml` ([RELEASE.md](RELEASE.md)); `pr-review.yml` ([GITHUB-RULES.md](GITHUB-RULES.md)) |
 
-**Content-script entries**
+### Content-script entries
 
-| Script | Frames | Run at | Purpose |
-|--------|--------|--------|---------|
-| `main.tsx` | top only (`all_frames: false`; also self-guards `window.top !== window.self`) | `document_start` | Sidebar UI |
-| `frameScrollGuard.ts` | all | `document_idle` | Scroll isolation for pinned embeds |
-| `frameDiagnostics.ts` | all | `document_start` | Boot signal, SW partition cleanup, diagnostics |
-| `frameAudio.ts` | all (acts only in direct children of top) | `document_start` | Audio badge on hidden pins |
+| Script | Frames | Run at |
+|--------|--------|--------|
+| `main.tsx` | top only (and self-guards `window.top !== window.self`) | `document_start` |
+| `frameScrollGuard.ts` | all | `document_idle` |
+| `frameDiagnostics.ts` | all | `document_start` |
+| `frameAudio.ts` | all; acts only in direct children of the top frame | `document_start` |
 
-The subframe scripts run in **every** iframe on every page. Each one asks the background whether its origin is pinned before doing anything visible, so unrelated third-party iframes are left alone. `background.ts` locates the sidebar script for toolbar re-injection as `content_scripts[0]`, so **keep `main.tsx` first** in the manifest.
-
----
-
-## 4. Permissions
-
-| Permission | Used for |
-|------------|----------|
-| `storage` | Pins, settings, `lastActivePinId`, `sidebarHidden` in `chrome.storage.sync` |
-| `scripting` | Injecting the sidebar when the toolbar is clicked on a tab that doesn't have it yet |
-| `tabs` | `openTab`, broadcasting to all tabs, `getZoom` / `onZoomChange` |
-| `windows` | `chrome.windows.get` in `shouldMountSidebar`: only `normal` windows get a sidebar |
-| `cookies` | Re-writing pinned-site cookies to `sameSite: 'no_restriction'` (`lib/cookie-auth.ts`) |
-| `declarativeNetRequestWithHostAccess` | Stripping framing response headers and rewriting `Sec-Fetch-*` for pinned domains (`lib/embed-bypass.ts`) |
-| `webRequest` | Forwarding real `sub_frame` failures as `embedSubFrameFailed`, plus the DEBUG network trace |
-| `browsingData` | Partition repair (`repairEmbedPartition`) |
-| `host_permissions: <all_urls>` | Content scripts on every page; required by the DNR rules, cookie access and `webRequest` |
+**The subframe scripts run in every iframe on every page.** Each asks the background whether its origin is pinned (`browserSidebarSenderOriginIsPinned`, exact-origin match) before doing anything visible.
 
 ---
 
-## 5. Data model and storage
+## 4. Data, storage and permissions
 
 ```ts
 interface Pin {
   id: string;       // "discord", or "custom-<timestamp>" for user pins
   name: string;     // ≤ 32 chars (form maxLength)
-  url: string;      // normalized absolute URL (URL.href)
-  iconUrl: string;  // extension-relative ("icons/apps/x.svg") or absolute http(s); may be ""
-  order: number;    // strip position, kept 0..n-1 by reindexPins()
+  url: string;      // normalized absolute URL
+  iconUrl: string;  // "icons/apps/x.svg" (extension-relative), absolute http(s), or ""
+  order: number;    // 0..n-1, kept contiguous by reindexPins()
 }
 
 interface Settings {
@@ -181,457 +144,365 @@ interface Settings {
 }
 ```
 
-**Storage keys** (all in `chrome.storage.sync`, so they follow the user across devices)
+All keys live in **`chrome.storage.sync`**, so they follow the user across devices: `pins`, `settings`, `lastActivePinId` (written, never effectively read; §12), `sidebarHidden`.
 
-| Key | Purpose |
-|-----|---------|
-| `pins` | Ordered pin list |
-| `settings` | Panel width, theme |
-| `lastActivePinId` | Last clicked pin (written via `saveLastActivePin`; has no effective reader, see section 14) |
-| `sidebarHidden` | Strip hidden on all pages |
+- **Panel-open state is per-tab React state** and is never persisted. Session storage is unused; the worker only deletes the stale keys `gxPanelOpen` / `gxPanelPinId` at start.
+- **Defaults** (`lib/defaults.ts`): pins for Messenger, Instagram, X, Reddit, Discord, ChatGPT, Claude; `STRIP_WIDTH` 48; panel 300 / 1000 / 600; `IFRAME_LOAD_TIMEOUT_MS` 15000.
+- **Defaults are seeded only on first install** (no `pins` key) or by **Reset to defaults**. Existing users never receive new default pins.
+- **Theme:** `resolveThemeId()` maps any unknown stored value, including the old `dark` and `gx-red`, to `crimson`.
 
-Panel-open state is **per-tab React state** and is never persisted. `chrome.storage.session` holds nothing: the worker only removes the stale pre-rename keys `gxPanelOpen` / `gxPanelPinId` at start.
+### Permissions
 
-**Theme values.** Builds before theme presets stored `theme: 'dark'`. `resolveThemeId()` maps that, and any unknown value, to `crimson` (the original look). That includes `gx-red`, the id this preset had before it was renamed. Always read the theme through `resolveThemeId`.
-
-**Defaults** (`src/lib/defaults.ts`)
-
-- `DEFAULT_PINS`: Messenger, Instagram, X, Reddit, Discord, ChatGPT, Claude.
-- `STRIP_WIDTH` 48; `PANEL_MIN_WIDTH` / `PANEL_MAX_WIDTH` / `PANEL_WIDTH` 300 / 1000 / 600.
-- `IFRAME_LOAD_TIMEOUT_MS` 15000: the outer embed-failure net.
-- Defaults are seeded only on install when no `pins` key exists (`onInstalled`), or on **Reset to defaults**. Existing users never receive new default pins automatically.
+| Permission | Used for |
+|------------|----------|
+| `storage` | The keys above |
+| `scripting` | Injecting the sidebar on toolbar click into a tab that lacks it |
+| `tabs` | `openTab`, broadcasts, `getZoom` / `onZoomChange` |
+| `windows` | Only `normal` windows get a sidebar (`shouldMountSidebar`) |
+| `cookies` | SameSite relaxation (§6, layer 3) |
+| `declarativeNetRequestWithHostAccess` | Header stripping and `Sec-Fetch-*` rewrite (§6, layers 1–2) |
+| `webRequest` | Forwarding `sub_frame` failures; DEBUG network trace |
+| `browsingData` | Partition repair (§6, layer 4) |
+| `host_permissions: <all_urls>` | Content scripts everywhere; required by DNR, cookies and `webRequest` |
 
 ---
 
-## 6. Content-script UI
+## 5. Sidebar UI
 
-### Mounting
+### 5.1 Mounting (`main.tsx`)
 
-`main.tsx` runs once per top-level frame:
-
-1. Bails out in iframes, or if `#browser-sidebar-host` already exists (the toolbar handler may inject a second time).
-2. In parallel, asks the background `shouldMountSidebar` and loads storage. The background answers `false` for non-`normal` windows (`window.open()` popups such as OAuth dialogs, app and devtools windows). **No answer** (dead context, worker error) means mount.
-3. Injects the page-shift stylesheet, appends `#browser-sidebar-host` to `<html>`, attaches a **closed** shadow root, and renders `SidebarApp`.
-
-### Component tree
+1. Bail out in iframes, or if `#browser-sidebar-host` already exists (toolbar re-injection).
+2. In parallel, ask `shouldMountSidebar` and load storage. The background answers `false` for non-`normal` windows (OAuth popups, app and devtools windows). **No answer means mount** (fail-open).
+3. Re-check for the host (it may have appeared during the round trip), inject page-shift CSS, attach a **closed** shadow root to `#browser-sidebar-host` on `<html>`, render `SidebarApp`.
 
 ```
-.sidebar-root[data-theme]     (.hidden when sidebarHidden, .resizing during width gestures)
-├── .reload-notice            ← extension context died (see Runtime guard)
-├── IconStrip                 ← pin buttons (+ .pin-audio-badge) and gear
-├── AppPanel                  ← .open overlays the page
-│   ├── .panel-header         (title, refresh, close)
-│   └── .panel-body
-│       ├── .loading-view
-│       ├── .panel-iframe ×N  ← one per warm frame; inactive ones get .hidden
-│       ├── .fallback-view    ← "Open in new tab" + "Repair & retry"
-│       └── .resize-handle
-└── SettingsPanel             ← .open; theme grid, pin list, current-page card, add/edit form, width, reset
+.sidebar-root[data-theme]     (.hidden, .resizing)
+├── .reload-notice            extension context died (§5.9)
+├── IconStrip                 pin buttons, .pin-audio-badge, gear
+├── AppPanel (.open)          overlays the page
+│   ├── .panel-header         title, refresh, close
+│   └── .panel-body           .loading-view, .panel-iframe ×N, .fallback-view, .resize-handle
+└── SettingsPanel (.open)     theme grid, pin list, current-page card, add/edit form, width, reset
 ```
 
-`SidebarApp.tsx` is split into labelled sections: warm-frame bookkeeping → timers + iframe inspection → embed verification + failure handling → panel open / close / preload → strip interactions + iframe events → settings + pin management → panel resize → effects. Many values are mirrored into refs (`panelOpenRef`, `activePinIdRef`, `pinsRef`, `warmFramesRef`, …) so long-lived listeners and timers read current state without re-registering. When you add state that a listener or timer reads, mirror it the same way.
+`SidebarApp.tsx` is split into labelled sections: warm frames → timers and iframe inspection → embed verification → panel open/close/preload → strip and iframe events → settings and pins → resize → effects.
 
-### Themes
+### 5.2 Themes
 
-Each preset is a block of CSS custom properties under `[data-theme='<id>']` in `sidebar.module.scss`. Crimson is the base block, which also applies when no `data-theme` is set. `SidebarApp` sets `data-theme` on `.sidebar-root`. Every colour in the stylesheet resolves to a theme token, so switching presets is a single attribute change.
+Each preset is a `[data-theme='<id>']` block of CSS custom properties in `sidebar.module.scss`; Crimson is the base and also applies with no `data-theme`. **Every colour resolves to a theme token**, so switching is one attribute change. `themes.ts` holds only ids and names; each settings swatch carries its own `data-theme` to preview real colours. Theme changes go through `saveAndBroadcast()` (§5.10). The options page has no theme picker but preserves the stored theme.
 
-`themes.ts` holds only ids and display names. Each settings swatch card carries its own `data-theme`, so it previews its preset's real colours without duplicating them in TypeScript.
+### 5.3 Page layout and fixed-element shift
 
-A theme change goes through the normal `saveAndBroadcast()` path (section 7), so every open tab updates. The options page has no theme picker, but it preserves the stored theme when it saves.
+**The panel overlays the page; only the strip shifts it.** `applyLayoutClasses()` sets one class on `<html>` (styles in `page-shift.module.scss`):
 
-### Page layout
-
-`applyLayoutClasses()` (`sidebarUtils.ts`) sets exactly one class on `<html>`. The styles live in `page-shift.module.scss`. **The panel overlays the page**, so the page is only ever shifted by the strip width:
-
-| `html` class | When | `margin-left` / `--browser-sidebar-shift` |
-|--------------|------|-------------------------------------------|
+| Class | When | Shift |
+|-------|------|-------|
 | `browser-sidebar-strip-visible` | strip only | strip width |
-| `browser-sidebar-open` | panel or settings open | strip width (panel overlays) |
+| `browser-sidebar-open` | panel or settings open | strip width |
 | `browser-sidebar-hidden` | hidden via toolbar | `0` |
-| `browser-sidebar-resizing` (extra) | live width gesture | disables the 0.2s margin/translate transitions |
+| `browser-sidebar-resizing` (extra) | live width gesture | disables the 0.2s transitions |
 
-`--browser-sidebar-strip-width` and `--browser-sidebar-panel-width` are written on both `documentElement` and the sidebar root (`setCssVariables`, `setPanelWidthCss`), because both sides of the shadow boundary read them.
+`--browser-sidebar-strip-width` / `--browser-sidebar-panel-width` are written on both `documentElement` and the sidebar root, because both sides of the shadow boundary read them.
 
-### Panel open/close animation
+`html { margin-left }` doesn't move viewport-anchored elements (`position: fixed`, or `absolute` against the initial containing block, e.g. YouTube's `ytd-app`). `fixedShift.ts` handles those:
 
-- `.app-panel` animates `width` (open 0.22s decelerate, close 0.18s accelerate; disabled under `prefers-reduced-motion`).
-- The header and body **always keep the full panel width**; the animated panel width only clips them (a curtain reveal). If the contents tracked the animated width, the embedded site would re-lay out on every frame and reflow from ~0px on each reopen.
-- While closing, `AppPanel` keeps the last visible frame shown (`closingPinId`) so the collapse doesn't flash an empty panel.
+- Elements whose left edge is under the strip get `translate: var(--browser-sidebar-shift)` (the standalone property, so the site's `transform` is untouched); full-viewport-width bars also get a reduced `width`. Originals are saved for release; descendants of a managed element are skipped.
+- **Only `translate` is transitioned.** A width transition breaks site-managed bars' own measure/set loops.
+- **Sweep strategy:** `refreshFixedElementShift()` does a full release-and-reapply and runs **only on explicit state changes** (layout class flip, committed width, zoom). DOM mutations go through a `MutationObserver` debounced 250ms that updates incrementally.
 
-### Fixed-element shift (`fixedShift.ts`)
+### 5.4 Zoom compensation and resize
 
-The `html` margin only moves normal-flow content. Viewport-anchored elements stay under the strip: `position: fixed` elements, and `position: absolute` elements whose containing block is the initial containing block (e.g. YouTube's `ytd-app`). So:
+**Zoom.** Ctrl +/- would scale the in-page sidebar, so it is counter-scaled to stay a constant physical size. The zoom comes from the background (`getZoomFactor` at mount, `pageZoomChanged` on change), since content scripts can't call `chrome.tabs`. `setSidebarZoomFactor()` applies `scale(1/zoom)` to `.sidebar-root` and sets the page-side strip width to `48 / zoom` CSS px. At 100% the transform is removed entirely, because a transform creates a containing block for fixed children.
 
-- Each visible such element whose left edge is inside the strip gets `translate: var(--browser-sidebar-shift)`. This is the standalone `translate` property, so the site's own `transform` is untouched. The element is marked with `data-browser-sidebar-fixed-shift`, and its original inline values are saved for release.
-- Full-viewport-width bars also get `width: calc(<computed> - var(--browser-sidebar-shift))`.
-- Descendants of a managed element are never marked again (no double shift).
-- Both overrides read the same live CSS variable as the page margin, so resize and open/close stay in step. Only `translate` is transitioned: a width transition on site-managed bars breaks their own measure/set loops.
+**Resize** (handle drag and settings slider share one design):
 
-**Sweep strategy (important):** `refreshFixedElementShift()` does a **full sweep** (release all, re-measure, re-apply). Call it **only on explicit state changes**: layout class flip, committed panel width, zoom change. DOM mutations are handled **incrementally** by a `MutationObserver` debounced to 250ms (`RESWEEP_DEBOUNCE_MS`) that checks added subtrees, releases removed nodes, and re-verifies `class`/`style` changes. Running full sweeps on mutations caused a visible resize fight with site JS on github.com.
+- **Pointer capture** on the handle, not document listeners: cross-origin iframes swallow document mouse events.
+- **The iframe is width-locked during the gesture** (and `pointer-events: none`), so the embed reflows **once, on release**. Per-frame reflow made heavy embeds such as chatgpt.com jank and crash.
+- Live updates write only the CSS variable, rAF-throttled; React state is untouched. Pointer deltas are multiplied by the zoom factor.
+- **`commitPanelWidth()` runs once at gesture end**: React state, storage, `broadcastPinsUpdated`.
+- A `storage.onChanged` listener applies width changes from elsewhere, ignored while a local gesture is live (`widthGestureActiveRef`).
 
-### Browser-zoom compensation
+### 5.5 Warm frames (instant switching)
 
-The sidebar lives inside the page, so Ctrl +/- zoom would scale it. To keep it at a constant physical size:
+Up to **`WARM_FRAME_LIMIT` (4)** panel iframes stay mounted; each is a live renderer process, so the cap is deliberate.
 
-- At mount, `SidebarApp` asks the background for the tab's zoom (`getZoomFactor` → `chrome.tabs.getZoom`; content scripts can't call `chrome.tabs`). Later changes arrive as `pageZoomChanged` from `tabs.onZoomChange`.
-- `setSidebarZoomFactor()` counter-scales `.sidebar-root` by `scale(1/zoom)` (with `height: calc(100vh * zoom)`). On the page side it sets `--browser-sidebar-strip-width` to `STRIP_WIDTH / zoom` CSS px, so the page margin and fixed-element shift stay 48 device px. At 100% the inline transform is removed entirely, because a transform also creates a containing block for fixed children.
-- Drag-resize multiplies pointer deltas by the zoom factor so the panel edge tracks the cursor.
+- One iframe per pin, keyed `` `${pinId}:${src}:${nav}` `` (`warmFrameKey`). Bumping `nav` remounts a pristine frame.
+- **The array is insertion-stable**: moving an iframe in the DOM destroys its browsing context. LRU uses `lastUsed`; the active pin is never evicted.
+- **Inactive frames use `opacity: 0; pointer-events: none`, never `display: none`**, which would freeze rAF and stall background loads.
+- **Preload** after a 150ms hover or on pointer-down; a preload never evicts and is skipped when the cache is full.
+- Frames are dropped on pin delete or URL change, embed failure, refresh, and LRU eviction.
 
-### Panel resize
+### 5.6 Audio badge
 
-Width changes come from the `.resize-handle` drag or the settings slider. Both follow the same design:
+`frameAudio.ts` (pinned-origin frames that are direct children of the top frame) watches `<audio>`/`<video>` with capture-phase media listeners and posts `{ type: 'browser-sidebar:frame-audio', audible }` to the parent.
 
-- **Pointer capture, not document listeners.** `setPointerCapture` on the handle; `pointermove`/`pointerup`/`pointercancel` listen on the handle. Cross-origin iframes swallow document-level mouse events.
-- **Iframe width lock.** For the whole gesture the active iframe is frozen at its pre-gesture inline width (clipped by the panel's `overflow: hidden`), and `.sidebar-root.resizing .panel-iframe` gets `pointer-events: none`. The embed reflows **once, on release**. Per-frame reflow made heavy embeds (chatgpt.com) jank and crash.
-- **CSS variable only, once per frame.** Live updates write `--browser-sidebar-panel-width` through a `requestAnimationFrame` throttle (`setPanelWidthCss`) and never touch React state. The slider keeps its displayed value in `SettingsPanel` local state.
-- **Single commit.** `commitPanelWidth()` runs once at gesture end for both paths. It updates React state, writes storage, and calls `broadcastPinsUpdated`, so every open tab converges.
-- **Cross-tab convergence net.** A `chrome.storage.onChanged` listener applies width changes made elsewhere (other tabs, the options page, other devices). It ignores them while a local gesture is live (`widthGestureActiveRef`).
+- **Audible** = connected, playing, unmuted, volume > 0. Silence is reported after 1.5s, so track gaps don't flicker. While audible it re-checks every 2s, because removing a playing element fires no event the window sees.
+- **`postMessage`, not the background**, so `SidebarApp` can match `event.source` to an iframe's `contentWindow`. That identifies the exact pin even when two pins share an origin.
+- State is keyed by `warmFrameKey` (a remounted frame drops its badge). The badge shows only on **non-active** pins.
 
-### Warm frames (instant pin switching)
+### 5.7 Input isolation
 
-Up to `WARM_FRAME_LIMIT` (4) panel iframes stay mounted. Each warm cross-origin frame is a live renderer process, so the cap is deliberate.
+- **Keyboard:** a capture-phase document listener (registered at `document_start`) stops key events aimed at sidebar form fields; a bubble-phase stop on the host keeps sidebar key events from reaching page listeners.
+- **Wheel, sidebar → page:** a non-passive wheel listener on `.sidebar-root` calls `preventDefault()` except over `.icon-strip` / `.settings-body`, which contain overscroll via CSS.
+- **Wheel, embed → page:** wheel events in a cross-origin iframe never reach the parent, so `frameScrollGuard.ts` sets `overscroll-behavior: contain` inside pinned frames.
 
-- **One iframe per pin**, keyed `` `${pinId}:${src}:${nav}` `` (`warmFrameKey`). `nav` is a monotonic per-pin counter, so a forced refresh remounts a pristine frame.
-- **Insertion-stable order.** The array is never reordered, because moving an iframe in the DOM destroys its browsing context. LRU recency is the `lastUsed` timestamp. The active pin is never evicted.
-- **Hidden, not frozen.** Inactive frames use `.panel-iframe.hidden` (`opacity: 0; pointer-events: none`), never `display: none`, which would freeze rAF/animations and stall background loads.
-- **Speculative preload** (`preloadPin`): after a 150ms hover dwell (`PIN_PRELOAD_HOVER_DELAY_MS`) or on pointer-down, the pin's hidden frame is mounted. A preload never evicts a frame; it is skipped when the cache is full.
-- **Dropped** when the pin is deleted or its URL changes (`pinsUpdated`), on embed failure, on refresh, and on LRU eviction. Background frames that finish loading are marked `ready`.
+### 5.8 Panel animation and dismissal
 
-### Audio badge
+`.app-panel` animates `width` (open 0.22s, close 0.18s; none under `prefers-reduced-motion`). **Header and body keep the full panel width and are clipped**, a curtain reveal; tracking the animated width would re-lay out the embed every frame. While closing, `AppPanel` keeps the last frame visible (`closingPinId`).
 
-`frameAudio.ts` runs in pinned-origin frames that are **direct children of the top frame** (nested frames can't be panel frames). It tracks `<audio>`/`<video>` elements with capture-phase media-event listeners and posts `{ type: 'browser-sidebar:frame-audio', audible }` to the parent:
+The panel or settings closes on: the same pin again, ✕, the gear (swaps to settings), a click anywhere on the page (capture-phase document listener), **leaving the tab** (`visibilitychange`), and **Open in new tab**. Closing settings by any path discards a half-filled form.
 
-- "Audible" means connected, playing, not muted, volume > 0. "Silent" is reported only after 1.5s of silence, so track gaps and seeks don't flicker the badge. While audible, it re-checks every 2s, because removing a playing element from the DOM fires no event this window can see.
-- It goes through `postMessage`, not the background, so `SidebarApp` can match `event.source` against each iframe's `contentWindow`. That identifies the exact pin even when two pins share an origin, and a message from the page or an unrelated iframe never maps to a pin.
-- State is keyed by `warmFrameKey`, so a frame that remounts or is evicted drops its badge without having sent "silent".
-- The strip shows the badge only on pins that are **not** the active pin.
-- **Not detected:** Web Audio API output, detached `new Audio()` elements, and media inside shadow roots.
+### 5.9 Runtime guard
 
-### Input isolation
+After an extension reload, content scripts in open tabs are orphaned and every `chrome.runtime.*` / `chrome.storage.*` call throws.
 
-- **Keyboard** (`keyboardIsolation.ts`), two layers. A document capture-phase listener, registered at `document_start`, calls `stopImmediatePropagation()` on key events targeting sidebar `input`/`textarea`/`select`. A bubble-phase stop on the host keeps every sidebar key event from reaching page listeners on `document`/`window`.
-- **Scroll, sidebar → page.** A non-passive wheel listener on `.sidebar-root` calls `preventDefault()` except over `.icon-strip` / `.settings-body`, which contain their own overscroll via CSS.
-- **Scroll, embed → page.** Wheel events over a cross-origin iframe never reach the parent, so chaining can only be stopped inside the frame. `frameScrollGuard.ts` asks `shouldGuardScroll`, and pinned-origin frames get `overscroll-behavior: contain` on `html` and `body`.
+- `browserSidebarRuntimeAlive()` checks `chrome.runtime?.id` (undefined, no throw, once invalidated).
+- `browserSidebarSafeSendMessage()` never throws; `undefined` means "no answer".
+- `resolveIconUrl()` caches and fails soft, so icons keep rendering.
+- A 5s interval shows **"Extension reloaded — refresh this page"**. The UI keeps rendering; only messaging is dead.
 
-### Dismissal
+### 5.10 User flows
 
-The panel (or settings) closes on:
+**Click a pin** (`handlePinClick`): close settings → if it's the open pin, `closePanel()` (warm frames stay mounted) → else set active pin, `saveLastActivePin`, open the panel and call `openPanelForPin`.
 
-- clicking the same pin again, the panel's ✕, or the gear (which swaps to settings);
-- a click anywhere on the page outside the sidebar. A capture-phase document listener handles this: clicks inside the shadow root retarget to the host, and clicks inside the cross-origin embed never reach the document;
-- **leaving the tab** (`visibilitychange` → hidden). This works even while the service worker is suspended;
-- **Open in new tab** from the fallback view.
+**`openPanelForPin`:**
 
-Closing settings by **any** path discards a half-filled add/edit form (an effect watches the open → closed transition).
+1. Reset per-open guards (failure flag, auto-repair budget, verify generation, fallback).
+2. **Warm fast path:** frame mounted with the same URL, `ready`, **and proven to run scripts** (boot signal, or same origin as the page) → show instantly. A `ready` frame without proof is re-verified, because blocked error pages also fire `onLoad`.
+3. **Loading in background:** show the spinner, restart verification and the timeout.
+4. **Cold open:** `await ensureEmbedRules`, bump `nav`, clear the origin's boot signal, mount, arm the 15s timeout.
 
-### Runtime guard (`runtimeGuard.ts`)
+Panel iframes use `sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads"`. **`allow-same-origin` is required**: it keeps the real origin, so cookies, SW cleanup and verification work. **Refresh** evicts the frame and takes the cold path.
 
-After an extension reload/update, content scripts already in open tabs are orphaned, and every `chrome.runtime.*` / `chrome.storage.*` call throws `Extension context invalidated`. One throw inside a React render would kill the sidebar.
+**Fallback actions:** **Open in new tab** opens the URL next to the source tab (`index + 1`, `openerTabId`) and closes the panel. **Repair & retry** runs `repairEmbedPartition`, evicts the frame and cold-opens.
 
-- `browserSidebarRuntimeAlive()`: `chrome.runtime?.id` is `undefined` (no throw) once invalidated.
-- `browserSidebarSafeSendMessage()`: no-throw `sendMessage`; `undefined` means "no answer". **Use it for every content-side send.**
-- `resolveIconUrl()` caches resolved icon URLs and fails soft, so icons keep rendering.
-- A 5s interval sets `runtimeDead` and shows **"Extension reloaded — refresh this page"**. The UI keeps rendering; only messaging is dead.
+**Settings:** appearance, **Pin current page** (one click from `getCurrentPagePinDefaults()`, rejects duplicate URLs) or **Edit before adding**, **+ Add website** (manual form, no duplicate check), edit/delete, drag-to-reorder (strip too), width slider, reset. **Every change goes through `saveAndBroadcast()`**: a sync-storage write, then `broadcastPinsUpdated`, which pushes `pinsUpdated` to all tabs and re-syncs embed support. The options page offers the same except theme and pin-current-page.
+
+**Toolbar icon:** toggles `sidebarHidden`, messages the clicked tab, then broadcasts to all tabs. A tab without the content script gets `content_scripts[0]` injected. Non-`http(s)` tabs are skipped.
 
 ---
 
-## 7. User flows
+## 6. Embed pipeline
 
-### Click a pin (`handlePinClick`)
+Each layer targets a different kind of block. Layers 1–3 run in the background.
 
-```
-click pin
-  → close settings if open
-  → same pin and panel open?  → closePanel()  (clears activePinId; done)
-  → set activePinId, send saveLastActivePin
-  → setPanelOpen(true), openPanelForPin(pin)      ← always try the panel first
-```
+| Layer | Problem | Mechanism |
+|-------|---------|-----------|
+| 1 | Framing response headers | DNR rule 1 strips them |
+| 2 | Server-side detection via fetch metadata | DNR rule 2 rewrites `Sec-Fetch-*` |
+| 3 | Session cookies not sent to a third-party frame | Re-write cookies `SameSite=None` |
+| 4 | Partitioned service worker serves cached XFO | In-frame SW unregister + global repair |
+| 5 | Anything left: JS frame-busting, off-site sign-in | Runtime verification → fallback view |
 
-`closePanel()` keeps warm frames mounted and clears the active pin.
+### Layer 1: response-header stripping
 
-### Open the panel (`openPanelForPin`)
+Chrome enforces framing headers before any script runs, so they must be removed from the response. A DNR session rule for `sub_frame` requests to pinned hostnames (`www.` stripped; `requestDomains` matches subdomains) **removes** `X-Frame-Options`, `Content-Security-Policy`, `Content-Security-Policy-Report-Only`, `X-Content-Security-Policy`, `Cross-Origin-Embedder-Policy`, and **sets** `Cross-Origin-Resource-Policy: cross-origin` (needed when the host page enforces COEP).
 
-1. Reset per-open guards: `embedFailureHandled`, the auto-repair budget, the verify generation, and `fallbackPin`.
-2. **Warm fast path.** If the pin's frame is mounted with the same URL, is `ready`, **and** has proven its scripts run (boot signal, or same-origin with the page), show it instantly with no network and no rule gate. A `ready` frame without that proof is re-verified instead, because blocked error pages fire `onLoad` too.
-3. **Already loading in background.** Show the spinner, restart verification, and arm the load timeout.
-4. **Cold open.** `await ensureEmbedRulesReady()`, bump the nav counter, clear the origin's stale boot signal, mount a fresh iframe, and arm the 15s timeout.
+**Only pinned hosts are covered.** A redirect to another domain (chatgpt.com → auth.openai.com) keeps its headers; see layer 5.
 
-Panel iframes are sandboxed with `allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads`. `allow-same-origin` keeps the frame's real origin so cookies, service-worker cleanup and verification work.
+### Layer 2: fetch-metadata spoofing
 
-**Refresh** evicts the active warm frame and calls `openPanelForPin`, which then takes the cold path.
+Meta (messenger.com) answers `Sec-Fetch-Dest: iframe` with "Your Request Couldn't be Processed". Rule 2 makes the request look like a typed address-bar visit (`document` / `navigate` / `none` / `?1`, no `Referer`). It is committed in a **separate `updateSessionRules` call** so a rejected rewrite can't take rule 1 down.
 
-### Fallback view actions
+**When rules sync** (`browserSidebarSyncEmbedSupport`, rules then cookies; idempotent): `onInstalled`, `onStartup`, `broadcastPinsUpdated`, `resetStorage`, `ensureEmbedRules` on signature change, and **at the top level of every worker wake**. Session rules die with the browser session, and Chrome skips `onStartup` on crash-restore.
 
-- **Open in new tab** sends `openTab`. The background opens the URL **next to the source tab** (same window, `index + 1`, `openerTabId` set), then the panel closes.
-- **Repair & retry** runs `repairAndRetry`: `repairEmbedPartition`, evict the frame, cold-open again (section 8, layer 4).
+### Layer 3: cookie/session reuse (`cookie-auth.ts`)
 
-### Settings
+The panel is third-party, so `SameSite=Lax`/`Strict`/unspecified cookies aren't sent and signed-in sites show a login page. The cookie jar is browser-wide, so re-writing the cookies lets the frame reuse the normal session:
 
-The gear opens `SettingsPanel` (closing the app panel). It offers:
+- `browserSidebarRelaxPinnedSiteCookies()` re-writes every **Secure** pinned-domain cookie as `no_restriction`, preserving domain/host-only and session/persistent. Non-Secure cookies are skipped.
+- A `cookies.onChanged` watcher, registered synchronously at worker top level, re-relaxes cookies that sites re-issue. Its own writes are `no_restriction` and ignored, so it can't loop.
 
-- **Appearance**: the six theme presets.
-- **Pin current page**: one-click add from `getCurrentPagePinDefaults()` (title, URL, favicon), or **Edit before adding**.
-- **+ Add website**: pre-fills the form with the current page and scrolls to it.
-- **Add / edit** by name, URL, and optional icon URL. Quick-pin rejects a URL that is already pinned; the manual form does not check. Editing the open pin reloads the panel.
-- **Delete** and **drag-to-reorder** (HTML5 DnD; the strip supports drag too).
-- **Width slider** and **Reset to defaults** (`resetStorage`).
+> **Security cost:** this weakens CSRF protection for pinned sites **browser-wide**, not just in the panel. Keep it scoped to pinned domains.
 
-Every change goes through `saveAndBroadcast()`: a `chrome.storage.sync` write, then `broadcastPinsUpdated`. The background pushes `pinsUpdated` to all tabs and re-syncs embed support (DNR rules + cookies).
+### Layer 4: service-worker partition defense
 
-The **options page** (`src/popup/PopupApp.tsx`) offers pin management, the width slider and reset, using the same messages. It has no theme picker and no "pin current page".
+A pinned site's SW in the **(host-site, site) storage partition** can answer panel navigations **from cache with `X-Frame-Options` intact**; DNR and `webRequest` never see it. This is the x.com "refused to connect" failure.
 
-### Toolbar icon (`chrome.action.onClicked`)
+- **In-frame:** `frameDiagnostics.ts` unregisters the partition's SWs immediately, every 3s, and on `pagehide`. It only helps after a successful load, since blocked frames run no scripts.
+- **Repair** (`repairEmbedPartition`): `browsingData.remove({}, { serviceWorkers: true, cache: true })`. **It must be unfiltered**: the origin-scoped variant leaves partitioned SWs in place. **So it clears every site's SWs and cache**, and is limited to **once per panel-open automatically, with a 30s global cooldown** (`AUTO_REPAIR_COOLDOWN_MS`), plus the manual **Repair & retry**.
 
-The toolbar icon toggles `sidebarHidden` in sync storage and sends `setSidebarHidden` to the clicked tab, then broadcasts it to all tabs. If the clicked tab has no content script, the background injects `content_scripts[0]` with `scripting.executeScript`. `isInjectableUrl()` skips non-`http(s)` tabs (`chrome://`, `about:`, …).
+### Layer 5: runtime verification (`SidebarApp.tsx`)
 
----
-
-## 8. Embed pipeline
-
-The panel embeds pinned sites in a **cross-origin iframe**, the exact context many sites block. Each layer below targets a different kind of block. Layers 1–3 run in the background; layers 4–5 involve the frame scripts and `SidebarApp`.
-
-### Layer 1: Response-header stripping (DNR rule 1)
-
-Chrome enforces framing headers before any page script runs, so they must be removed from the response. `browserSidebarSyncEmbedBypassRules()` installs a session rule for `sub_frame` requests to the pinned hostnames (`www.` stripped; `requestDomains` also matches subdomains). The rule:
-
-- **removes** `X-Frame-Options`, `Content-Security-Policy`, `Content-Security-Policy-Report-Only`, `X-Content-Security-Policy`, and `Cross-Origin-Embedder-Policy`;
-- **sets** `Cross-Origin-Resource-Policy: cross-origin`. This is required when the host page enforces COEP `require-corp`.
-
-Only **pinned** hosts are covered. If a pinned site navigates the frame to another domain (e.g. chatgpt.com → auth.openai.com for sign-in), that domain's headers are left intact. See "off-site block" in layer 5.
-
-### Layer 2: Fetch-metadata spoofing (DNR rule 2)
-
-Some sites detect framing server-side from request headers. Meta (messenger.com), for example, answers `Sec-Fetch-Dest: iframe` with "Your Request Couldn't be Processed". Rule 2 makes the navigation look like a typed address-bar visit: `Sec-Fetch-Dest: document`, `Sec-Fetch-Mode: navigate`, `Sec-Fetch-Site: none`, `Sec-Fetch-User: ?1`, with `Referer` removed.
-
-Rule 2 is committed in a **separate `updateSessionRules` call**, so a rejected Sec-Fetch rewrite can't take rule 1 down with it.
-
-**When the rules are synced** (`browserSidebarSyncEmbedSupport`: rules first, then cookies): `onInstalled`, `onStartup`, `broadcastPinsUpdated`, `resetStorage`, `ensureEmbedRules` (on signature change), and **at the top level of every service-worker wake**. That last trigger exists because session rules die with the browser session and Chrome skips `onStartup` on crash-restore. The sync is idempotent (`removeRuleIds` + `addRules`).
-
-### Layer 3: Cookie/session reuse (`cookie-auth.ts`)
-
-The panel is a third-party context, so Chrome doesn't send `SameSite=Lax`/`Strict`/unspecified cookies to it, and signed-in sites (e.g. claude.ai) would show a login page. The cookie jar is browser-wide, so re-writing those cookies lets the iframe reuse the user's normal session:
-
-- `browserSidebarRelaxPinnedSiteCookies()` re-writes every **Secure** pinned-domain cookie with `sameSite: 'no_restriction'` (which requires Secure). It preserves domain vs. host-only and session vs. persistent. Non-Secure cookies are skipped.
-- `browserSidebarWatchPinnedSiteCookies()` is a `cookies.onChanged` watcher registered synchronously at worker top level. It re-relaxes cookies that sites re-issue with restrictive SameSite values. Its own writes carry `no_restriction` and are ignored, so it can't loop.
-
-Security note: this weakens CSRF protection for pinned sites browser-wide, not just inside the panel. That is the cost of reusing sessions in a third-party frame. Keep it scoped to pinned domains.
-
-### Layer 4: Service-worker partition defense
-
-A pinned site's service worker registered in the **(host-site, site) storage partition** can answer later panel navigations **from cache with `X-Frame-Options` intact**. DNR and `webRequest` never see those responses. This is the x.com "refused to connect" failure.
-
-- **Continuous (in-frame).** `frameDiagnostics.ts`, in pinned-origin frames, unregisters all service workers in its partition immediately, every 3s, and on `pagehide`. Blocked frames never run scripts, so this only helps after a successful load.
-- **Repair (`repairEmbedPartition`).** Calls `browsingData.remove({}, { serviceWorkers: true, cache: true })` with **no origin filter**; the origin-scoped variant leaves partitioned SWs in place. Because the repair clears these for **all sites**, it is:
-  - **automatic at most once per panel-open**, with a global 30s cooldown (`AUTO_REPAIR_COOLDOWN_MS`), then retried in a fresh frame;
-  - **manual** via **Repair & retry**.
-
-### Layer 5: Runtime verification (`SidebarApp.tsx`)
-
-Some sites still refuse framing from page code (JS frame-busting, OAuth checks), and some blocks happen off the pinned site. The content script detects those failures instead of leaving a dead frame on screen.
-
-**Core problem:** from the parent, a blocked frame and a committed cross-origin document look the same (SecurityError on `location`, no `contentDocument`). The discriminator is the **frame's boot signal**. A committed pinned-origin document runs `frameDiagnostics.ts`, which (after `shouldManageServiceWorkers` confirms the origin) sends `panelFrameBooted`. The background relays it to the tab with the frame's `frameId`. The sidebar adds the origin to `bootedOriginsRef` and records `frameId → origin` in `panelFrameOriginsRef`. A blocked frame never runs scripts. Boot signals for an origin are cleared before every fresh navigation or preload.
-
-Each verification chain carries a **generation number**. Any open, close, or failure bumps it, cancelling stale timers.
+**Core problem:** from the parent, a blocked frame and a committed cross-origin document look identical (SecurityError on `location`, no `contentDocument`). **The discriminator is the boot signal:** a committed pinned-origin document runs `frameDiagnostics.ts`, which sends `panelFrameBooted`; the background relays it with the `frameId`; the sidebar records the origin (`bootedOriginsRef`) and `frameId → origin` (`panelFrameOriginsRef`). Boot signals are cleared before every fresh navigation. Each verification chain carries a **generation number**, bumped on open, close or failure, which cancels stale timers.
 
 | Check | Detail |
 |-------|--------|
-| Load timeout | 15s `IFRAME_LOAD_TIMEOUT_MS` net → `handleEmbedFailure` |
-| `about:blank` stall poll | every 250ms; **never fails on its own**. Failing here misclassified slow commits (chatgpt.com) as blocked |
-| Boot-signal grace | cross-origin frames: wait up to 2000ms (`IFRAME_BOOT_GRACE_MS`, polled every 100ms) for the boot signal, else "blocked at commit" |
-| Strict error-page match | readable frames only: `chrome-error:` location, **or** body text ≤ 250 chars matching `EMBED_BLOCKED_PATTERN`, so live content mentioning "failed to load" can't false-positive |
+| Load timeout | 15s → `handleEmbedFailure` |
+| `about:blank` stall poll | every 250ms; **never fails on its own** (failing misclassified slow commits such as chatgpt.com) |
+| Boot-signal grace | cross-origin: up to 2s (polled every 100ms) for the boot signal, else "blocked at commit" |
+| Error-page match | readable frames only: `chrome-error:` URL, or body ≤ 250 chars matching `EMBED_BLOCKED_PATTERN` |
 | Network failure | `embedSubFrameFailed` from the background (below) |
-| Post-success watchdog | 4s at 500ms intervals: catches error pages that commit late |
+| Post-success watchdog | 4s at 500ms: catches late error pages |
 
-**Background failure forwarding** (`background.ts`). Both forwarders send `embedSubFrameFailed { url, error, frameId }` to the tab:
+The background forwards `embedSubFrameFailed { url, error, frameId }` from:
 
-| `webRequest` event | Forwarded when |
-|--------------------|----------------|
-| `onErrorOccurred` (`sub_frame`) | URL is a pinned host, **or** it's a direct child of the page failing with `ERR_BLOCKED_BY_RESPONSE`/`ERR_BLOCKED_BY_CSP` |
-| `onCompleted` (`sub_frame`) | Direct child of the page, status ≥ 400, **non-pinned** host. This catches sign-in providers that answer a framed request with an ordinary error page (accounts.google.com's "403. That's an error.") instead of a framing block |
+- `onErrorOccurred` (`sub_frame`): a pinned host, **or** a direct child of the page failing with `ERR_BLOCKED_BY_RESPONSE`/`ERR_BLOCKED_BY_CSP`;
+- `onCompleted`: a direct child of the page, status ≥ 400, **non-pinned** host (e.g. accounts.google.com's "403. That's an error.").
 
-**Two failure handlers:**
+| Handler | Trigger | Auto-repair |
+|---------|---------|-------------|
+| `handleEmbedFailure` | any check above, or a failure on the active pin's origin | yes (layer 4 budget) |
+| `handleOffSiteBlocked` | a **non-pinned** failure whose `frameId` booted the active pin's origin: the site navigated to a sign-in page that refuses framing | no: the pinned site itself embeds fine |
 
-| Handler | Trigger | Auto-repair? |
-|---------|---------|--------------|
-| `handleEmbedFailure` | Any check above, or `embedSubFrameFailed` for the active pin's origin | Yes (layer 4 budget) |
-| `handleOffSiteBlocked` | `embedSubFrameFailed` for a **non-pinned** URL whose `frameId` previously booted the active pin's origin (`panelFrameOriginsRef`). Typically the pinned site navigated to a sign-in page that refuses framing | No: the pinned site embeds fine, so a SW wipe wouldn't help |
-
-The `frameId` match matters because the background forwards non-pinned failures for **any** direct child of the page. Without it, an unrelated iframe on the host page could trigger the fallback.
-
-Both handlers evict the frame and show the **fallback view**: pin icon and name, "This page can't be shown in the panel.", a hint to open it in a tab (e.g. to sign in), **Open in new tab**, and **Repair & retry**.
+**The `frameId` match prevents an unrelated iframe on the host page from triggering the fallback.** Both handlers evict the frame and show the fallback view.
 
 ### Rule gating (`ensureEmbedRules`)
 
-A just-woken worker may still be installing rules when the panel navigates. Every **cold** navigation (`openPanelForPin`, `preloadPin`) therefore awaits `ensureEmbedRules`, which resolves after the rules and cookie relaxation commit. If messaging fails, navigation proceeds and the 15s net still applies. Two fast paths, both keyed by `computePinUrlSignature(pins)` (the sorted pinned-URL list):
-
-- **Background:** if the signature matches what was synced in this worker lifetime, it answers immediately.
-- **Content:** within 60s (`EMBED_RULES_CACHE_TTL_MS`) of a successful assert for the same signature, the message is skipped entirely.
+A just-woken worker may still be installing rules when the panel navigates, so **every cold navigation awaits `ensureEmbedRules`**. If messaging fails, navigation proceeds and the 15s net still applies. Both sides skip work when `computePinUrlSignature(pins)` (the sorted pinned-URL list) is unchanged: the background answers immediately if it already synced that signature this worker lifetime, and the content script skips the message for 60s after a successful assert (`EMBED_RULES_CACHE_TTL_MS`).
 
 ---
 
-## 9. Message protocol
+## 7. Message protocol
 
-All messages use `chrome.runtime.sendMessage` / `chrome.tabs.sendMessage` with an `action` field. Async handlers return `true` from `onMessage` and call `sendResponse` later. Content-side sends go through `browserSidebarSafeSendMessage`. (Frame audio is the one exception: it uses `window.postMessage`, see section 6.)
+`chrome.runtime.sendMessage` / `chrome.tabs.sendMessage` with an `action` field. Async handlers return `true` and call `sendResponse` later. Frame audio is the only exception (`window.postMessage`, §5.6).
 
 **To the background**
 
 | Action | From | Purpose |
 |--------|------|---------|
 | `shouldMountSidebar` | `main.tsx` | Is the sender tab in a `normal` window? |
-| `openTab` | sidebar | Open a URL in a new tab next to the sender tab |
+| `openTab` | sidebar | Open a URL next to the sender tab |
 | `saveLastActivePin` | sidebar | Persist `lastActivePinId` |
-| `broadcastPinsUpdated` | sidebar, options | Push `pinsUpdated` (pins + settings from the message) to all tabs, then re-sync embed support |
+| `broadcastPinsUpdated` | sidebar, options | Push `pinsUpdated` to all tabs, re-sync embed support |
 | `getStorageData` | options | Load pins/settings with defaults |
-| `resetStorage` | sidebar, options | Restore defaults, broadcast, re-sync embed support |
-| `getZoomFactor` | sidebar | Report the sender tab's browser zoom |
-| `ensureEmbedRules` | sidebar | Navigation gate: resolve once DNR rules + cookies are committed |
-| `repairEmbedPartition` | sidebar | Global SW + cache wipe (layer 4) |
-| `shouldGuardScroll` | `frameScrollGuard` | Is this frame a pinned origin? |
-| `shouldReportAudio` | `frameAudio` | Is this frame a pinned origin? |
-| `shouldManageServiceWorkers` | `frameDiagnostics` | Is this frame a pinned origin? |
-| `panelFrameBooted` | `frameDiagnostics` | Boot signal; relayed to the frame's tab with `frameId` |
+| `resetStorage` | sidebar, options | Restore defaults, broadcast, re-sync |
+| `getZoomFactor` | sidebar | Sender tab's zoom |
+| `ensureEmbedRules` | sidebar | Navigation gate (§6) |
+| `repairEmbedPartition` | sidebar | Global SW + cache wipe |
+| `shouldGuardScroll` / `shouldReportAudio` / `shouldManageServiceWorkers` | frame scripts | Is this frame a pinned origin? |
+| `panelFrameBooted` | `frameDiagnostics` | Boot signal, relayed to the tab with `frameId` |
 
-The three `should*` origin checks share `browserSidebarSenderOriginIsPinned`, which compares the sender frame's origin with each pin URL's origin (exact origin, not hostname).
-
-**To the tab's sidebar** (handled in `SidebarApp`'s message effect)
+**To the sidebar** (`SidebarApp` message effect)
 
 | Action | Source | Purpose |
 |--------|--------|---------|
-| `pinsUpdated` | `broadcastPinsUpdated`, `resetStorage` | Replace pins/settings (incl. theme); drop warm frames for deleted/edited pins; close the panel if its pin is gone |
-| `setSidebarHidden` | toolbar click | Show/hide the strip |
+| `pinsUpdated` | broadcast, reset | Replace pins/settings; drop warm frames for deleted/edited pins; close the panel if its pin is gone |
+| `setSidebarHidden` | toolbar | Show/hide the strip |
 | `pageZoomChanged` | `tabs.onZoomChange` | Update zoom compensation |
-| `panelFrameBooted` | relay | Record the origin (and `frameId`) as booted |
-| `embedSubFrameFailed` | `webRequest.onErrorOccurred` / `onCompleted` | Network-level or HTTP-error embed failure (section 8, layer 5) |
-| `netLog` | `webRequest` trace | DEBUG: mirror network traces into the tab console |
+| `panelFrameBooted` | relay | Record a booted origin and `frameId` |
+| `embedSubFrameFailed` | `webRequest` | Network or HTTP embed failure |
+| `netLog` | `webRequest` trace | DEBUG: mirror traces into the tab console |
 
-**To add an action:** handle it in `background.ts` `onMessage` (return `true` if async), send it via `browserSidebarSafeSendMessage` (or handle it in the `SidebarApp` listener), and add it to these tables and to the protocol comment above the background `onMessage` handler.
+**Adding an action:** handle it in `background.ts` `onMessage` (return `true` if async), send it with `browserSidebarSafeSendMessage` or handle it in the `SidebarApp` listener, then update these tables and the protocol comment above the background `onMessage`.
 
 ---
 
-## 10. Concurrency and race conditions
+## 8. Race conditions
 
 | Problem | Mitigation |
 |---------|------------|
-| Several failure signals for one load | `embedFailureHandledRef` (reset per open) |
-| Stale verify / watchdog timers | Verify generation bumped on open, close, and failure |
+| Several failure signals for one load | `embedFailureHandledRef`, reset per open |
+| Stale verify / watchdog timers | Verify generation bumped on open, close, failure |
 | Cross-origin frame mistaken for failure | Boot signal + 2s grace |
-| Blocked retry inheriting a stale success | Boot signals cleared before each fresh navigation / preload |
-| Warm `ready` frame that was really an error page | Instant reuse requires a boot signal (or same origin); otherwise re-verify |
-| Network block invisible to in-page checks | `embedSubFrameFailed` from `webRequest` |
-| Unrelated page iframe triggering the fallback | Off-site failures act only if the `frameId` booted the active pin's origin |
-| Navigation racing a cold worker's rule install | Wake-time re-sync + `ensureEmbedRules` gate |
-| SW-wipe storm from repeated failures | One auto-repair per open + 30s global cooldown |
-| Warm frame reordered (DOM move = reload) | Insertion-stable array; LRU via `lastUsed` |
-| Failed frame reused | Evicted on failure, never reused |
-| External width change fighting a live drag | `widthGestureActiveRef` gate on the `storage.onChanged` listener |
-| MutationObserver resize fight with site JS | Full sweeps only on state changes; incremental otherwise; observer disconnected during sweeps |
-| Audio badge stuck after a frame is replaced | Badge state keyed by `warmFrameKey`, pruned when frames unmount |
-| Preload timer firing after unmount | Cleared in an unmount effect |
-| Double mount (toolbar re-injection, async mount check) | `#browser-sidebar-host` checked before and after the async `shouldMountSidebar` round trip |
-| Extension reload orphaning content scripts | `runtimeGuard.ts` wrappers + reload notice |
+| Retry inheriting a stale success | Boot signals cleared before each navigation / preload |
+| Warm `ready` frame that was an error page | Instant reuse requires boot proof |
+| Network block invisible in-page | `embedSubFrameFailed` from `webRequest` |
+| Unrelated page iframe triggering fallback | Off-site failures need a matching booted `frameId` |
+| Navigation racing a cold worker's rules | Wake-time re-sync + `ensureEmbedRules` gate |
+| SW-wipe storm | One auto-repair per open + 30s cooldown |
+| Warm frame moved in the DOM (= reload) | Insertion-stable array, LRU via `lastUsed` |
+| External width change during a drag | `widthGestureActiveRef` gate |
+| Resize fight with site JS | Full shift sweeps only on state changes; observer disconnected during sweeps |
+| Stuck audio badge after frame replacement | Badge keyed by `warmFrameKey`, pruned on unmount |
+| Preload timer after unmount | Cleared in an unmount effect |
+| Double mount | Host checked before and after the async mount check |
+| Extension reload orphaning scripts | `runtimeGuard.ts` + reload notice |
 
 ---
 
-## 11. Limitations
+## 9. Limitations
 
-These come from the iframe approach. Don't try to "fix" them without an architectural change.
+**These follow from the iframe approach. Don't try to "fix" them without an architectural change.**
 
-1. **No real browser-chrome sidebar.** The panel overlays the page; only the strip shifts content, and the viewport is not actually narrower.
-2. **JS / server-side anti-framing** (mainly OAuth sign-in like Google/Microsoft) can't be undone by header rewriting. These pages end up on the fallback view by design.
-3. **Third-party context.** Blocking third-party cookies in Chrome settings defeats the cookie relaxation. localStorage/IndexedDB stay partitioned, so some sites may keep asking to log in.
-4. **Partitioned SW caches** can poison embeds beyond the header rules' reach. The repair is global (all sites' service workers and cache), so it must stay rate-limited and user-visible.
-5. **Restricted pages.** Content scripts don't run on `chrome://`, the Web Store, etc.
-6. **Default-pin updates** reach existing installs only via **Reset to defaults**.
-7. **Fixed-element shift** doesn't reach site shadow roots or same-origin iframes. An element the site re-anchors or re-styles while managed keeps the stale override until the next state change.
-8. **Audio detection** misses Web Audio, detached media elements and media in shadow roots.
+1. The panel overlays the page; the viewport is never actually narrower.
+2. JS / server-side anti-framing (mainly Google/Microsoft OAuth) can't be undone by header rewriting. These pages land on the fallback view by design.
+3. Blocking third-party cookies defeats layer 3; localStorage/IndexedDB stay partitioned, so some sites keep asking to sign in.
+4. Partitioned SW caches can poison embeds beyond the header rules' reach; the only fix is global.
+5. Content scripts don't run on `chrome://`, the Web Store, etc.
+6. New default pins reach existing installs only via **Reset to defaults**.
+7. Fixed-element shift doesn't reach site shadow roots or same-origin iframes; an element the site restyles while managed keeps a stale override until the next state change.
+8. Audio detection misses Web Audio, detached `new Audio()` elements and media in shadow roots.
 
 ---
 
-## 12. Debugging and testing
+## 10. Extending the codebase
+
+| Task | How |
+|------|-----|
+| Add a default pin | Append to `DEFAULT_PINS` in `lib/defaults.ts`, add an SVG under `icons/apps/`. Existing installs get it only via reset |
+| Add a theme | `{ id, name }` in `THEME_PRESETS` + a `[data-theme='<id>']` block in `sidebar.module.scss`. Use tokens, never literal colours |
+| Strip another header | Add to `HEADERS_TO_STRIP` in `lib/embed-bypass.ts`. Keep it conservative: it applies to every pinned domain |
+| Change layout sizes | `BROWSER_SIDEBAR_DEFAULTS`; both width sliders read the min/max. The SCSS files hold fallback values for the CSS variables |
+| Touch the page | Go through `sidebarUtils.ts`; call `refreshFixedElementShift()` after anything that changes the shift |
+| Add a subframe script | Gate it on a `should*` origin check (§2) |
+| Add a message | §7 |
+
+---
+
+## 11. Debugging and testing
 
 ### Logs
 
-The build ships verbose **DEBUG** logging unconditionally: every `sub_frame` request on every page is traced, and `frameDiagnostics.ts` logs (and probes storage) in every frame on every site.
+**DEBUG logging ships unconditionally**: every `sub_frame` request on every page is traced, and `frameDiagnostics.ts` logs in every frame.
 
-| Where | What |
-|-------|------|
-| Service worker console (extension card → **Service worker**) | `[browser-sidebar]` rule/cookie sync, `ensureEmbedRules`, repair; `[browser-sidebar:net]` traces |
-| Tab console | `[browser-sidebar]` verification traces and `Embed failure:` diagnostics; `[browser-sidebar:net]` mirror; `[browser-sidebar:frame <host>]` in-frame reports |
+| Console | Prefixes |
+|---------|----------|
+| Service worker (extension card → **Service worker**) | `[browser-sidebar]` rule/cookie sync, repair; `[browser-sidebar:net]` traces |
+| Tab | `[browser-sidebar]` verification and `Embed failure:`; `[browser-sidebar:net]` mirror; `[browser-sidebar:frame <host>]` |
 
-Reload the extension at `chrome://extensions` after manifest or permission changes. Open tabs then show the reload notice until refreshed.
+Reload the extension after manifest or permission changes; open tabs show the reload notice until refreshed.
 
-### Debug a site that won't embed
+### A site won't embed
 
-1. Check the `[browser-sidebar:net]` traces. Did the `sub_frame` request fire? Are `xFrameOptions` / `cspFrameAncestors` still present? Is the response `fromCache: true` with XFO intact? That last case is a poisoned SW partition: use **Repair & retry**.
-2. Check the `Syncing embed bypass rules for domains:` log. Is the frame's final domain (after redirects) in the list? If not, the rules don't cover it. A redirect to a sign-in domain shows up as `Panel frame left the pinned site and was blocked`, which is expected.
-3. If the headers are gone but the fallback still shows, read the `Embed failure:` diagnostics. SecurityError with no boot signal within 2s means the frame never committed: the site is doing JS/server-side anti-framing, and the fallback is the expected outcome.
-4. If the fallback appears instantly on a working site, check that `EMBED_BLOCKED_PATTERN` isn't matching real page text.
+1. **`[browser-sidebar:net]`:** did the request fire? Are `xFrameOptions` / `cspFrameAncestors` still present? `fromCache: true` with XFO intact means a poisoned SW partition: **Repair & retry**.
+2. **`Syncing embed bypass rules for domains:`** Is the frame's final domain (after redirects) listed? `Panel frame left the pinned site and was blocked` is the expected off-site case.
+3. **`Embed failure:`** SecurityError with no boot signal within 2s means JS/server-side anti-framing; the fallback is correct.
+4. Fallback instantly on a working site: check `EMBED_BLOCKED_PATTERN` isn't matching real page text.
 
 ### Manual test checklist
 
-There is no automated test in CI (the release workflow runs only `typecheck` and `build`). Run these before a release:
+**CI runs only `typecheck` and `build`.** Run these before a release:
 
 | Scenario | Expected |
 |----------|----------|
-| Click a default pin (X, Instagram, Discord, ChatGPT, Claude, …) | Panel animates open and loads the site |
-| OAuth page as a pin, or sign in from inside an embed | Fallback view; **Open in new tab** opens next to the current tab and closes the panel |
-| X after repeated opens | If "refused to connect": one auto-repair; manual **Repair & retry** heals |
-| Click the same pin again | Panel closes without flashing empty; highlight clears |
-| Click the page outside the sidebar / switch tabs | Panel closes |
-| Hover a pin 150ms, then click | Opens warm-instant |
-| Reopen a recently used pin | Instant, no reload |
-| Play audio in a pin, switch to another pin | Badge on the first pin's icon; clears ~1.5s after it stops |
-| Scroll an embed past its end | Host page doesn't scroll |
-| Drag the resize handle / move the slider | Smooth; the embed reflows once on release; other tabs pick up the width |
-| Change theme in settings | All open tabs switch; options page save keeps the theme |
-| Ctrl +/- on the page | Sidebar keeps its physical size |
-| Settings → Pin current page | Current tab added with title + favicon |
-| Close settings with a half-filled form | Form is empty on reopen |
+| Click a default pin | Panel animates open and loads the site |
+| OAuth page as a pin, or sign in inside an embed | Fallback; **Open in new tab** opens beside the tab and closes the panel |
+| X after repeated opens | "Refused to connect" triggers one auto-repair; **Repair & retry** heals |
+| Same pin again / click page / switch tabs | Panel closes, no empty flash |
+| Hover a pin 150ms then click; reopen a recent pin | Instant, no reload |
+| Audio in a pin, then switch pins | Badge on the first pin; clears ~1.5s after it stops |
+| Scroll an embed past its end | Page doesn't scroll |
+| Drag resize / slider | Smooth; embed reflows once; other tabs follow |
+| Change theme | All tabs switch; options-page save keeps it |
+| Ctrl +/- | Sidebar keeps its physical size |
+| Pin current page | Added with title + favicon |
+| Close settings mid-form | Form empty on reopen |
 | Toolbar click | Strip hides/shows on all tabs; margin resets |
-| "Sign in with Google" popup window | No sidebar in the popup |
-| Reload the extension with tabs open | "Extension reloaded — refresh this page" notice |
+| "Sign in with Google" popup | No sidebar in the popup |
+| Reload the extension with tabs open | Reload notice |
 
 ### E2E scripts
 
-`tests/e2e/` holds ad-hoc Playwright scripts that launch Chromium with `dist/` loaded and drive local pages (`test.html`, `scroll.html`):
+`tests/e2e/` holds ad-hoc Playwright scripts that load `dist/` into Chromium against local pages (`test.html`, `scroll.html`): `verify-run.cjs` (page and fixed-element shift), `scrolltest-run.cjs` (scroll isolation), `dragtest.cjs` (strip reorder), `zoomtest.cjs` (zoom), `yt-diagnostic.cjs` (YouTube layout), `probe.js` (ad-hoc).
 
-| Script | Covers |
-|--------|--------|
-| `verify-run.cjs` | Page shift and fixed/absolute element shift |
-| `scrolltest-run.cjs` | Scroll isolation |
-| `dragtest.cjs` | Strip drag-to-reorder |
-| `zoomtest.cjs` | Zoom compensation |
-| `yt-diagnostic.cjs` | YouTube layout with the sidebar |
-| `probe.js` | Ad-hoc probe |
-
-To run one: `npm run build`, `npm install --no-save playwright-core`, edit the hardcoded `DIST` constant at the top of the script (it points to a macOS path), then `node tests/e2e/<script>`. They are **not wired into `package.json` or CI**, and none cover themes or the audio badge.
+To run one: `npm run build`, `npm install --no-save playwright-core`, edit the hardcoded macOS `DIST` path at the top, then `node tests/e2e/<script>`. **They are not in `package.json` or CI**, and none cover themes or the audio badge.
 
 ---
 
-## 13. Extending the codebase
+## 12. Known issues
 
-- **Add a default pin:** append to `BROWSER_SIDEBAR_DEFAULTS.DEFAULT_PINS` (`src/lib/defaults.ts`) and add an SVG under `icons/apps/`. Existing installs only get it via **Reset to defaults**.
-- **Add a theme:** add `{ id, name }` to `THEME_PRESETS` (`src/lib/themes.ts`) and a matching `[data-theme='<id>']` token block in `sidebar.module.scss`. Use theme tokens, never literal colours, in new styles.
-- **Strip another framing header:** add it to `HEADERS_TO_STRIP` in `src/lib/embed-bypass.ts`. Keep the list conservative: it applies to every pinned domain.
-- **Add a message action:** see the end of [Section 9](#9-message-protocol).
-- **Change layout sizes:** use the `BROWSER_SIDEBAR_DEFAULTS` constants (both width sliders already read `PANEL_MIN_WIDTH` / `PANEL_MAX_WIDTH`). `page-shift.module.scss` and `sidebar.module.scss` have fallback values for the CSS variables.
-- **Touch the page from the content script:** go through `sidebarUtils.ts`, and call `refreshFixedElementShift()` after any change that affects the page shift.
-- **Add a subframe content script:** gate it on a background `should*` origin check, like the existing three. It will run in every iframe on the web.
-
----
-
-## 14. Known issues and cleanup candidates
-
-Found while writing this guide. None is fixed here; listed so they aren't rediscovered.
+Not fixed; listed so they aren't rediscovered.
 
 | Item | Where | Notes |
 |------|-------|-------|
-| `togglePanel` and `getState` handlers have no sender | `SidebarApp.tsx` message effect | Dead code. `lastOpenedPinIdRef` exists only to serve `togglePanel` |
-| `lastActivePinId` has no effective reader | `saveLastActivePin`; `handleReset` in `SidebarApp.tsx` | A sync-storage write per pin click. The only read (after reset) is immediately cleared by `closePanel()` |
-| Stale comment: repair "must stay user-invoked, never automatic" | `background.ts`, `repairEmbedPartition` handler | Contradicted by the auto-repair in `handleEmbedFailure` (once per open, 30s cooldown) |
-| Stale comment + call: `storage.session.setAccessLevel` "for panel-open state" | `background.ts` top | Nothing uses session storage any more |
-| DEBUG logging always on | `background.ts` `webRequest` trace, `frameDiagnostics.ts` | Traces every `sub_frame` request and logs in every frame of every site. Consider a build flag |
-| `package.json` `version` (0.1.0) ≠ `manifest.json` (0.2.4) | root | Only the manifest version is used (ZIP name, Chrome). Bump both or drop the field's meaning |
+| Dead `togglePanel` / `getState` handlers | `SidebarApp.tsx` message effect | Nothing sends them; `lastOpenedPinIdRef` exists only for `togglePanel` |
+| `lastActivePinId` never effectively read | `saveLastActivePin`, `handleReset` | A sync write per pin click; the one read is immediately cleared by `closePanel()` |
+| Stale comment: repair "must stay user-invoked, never automatic" | `background.ts`, `repairEmbedPartition` | Contradicted by auto-repair (§6, layer 4) |
+| Stale `storage.session.setAccessLevel` call "for panel-open state" | `background.ts` top | Session storage is unused |
+| DEBUG logging always on | `background.ts`, `frameDiagnostics.ts` | Consider a build flag |
+| `package.json` version 0.1.0 ≠ manifest 0.2.7 | root | Only the manifest version is used |
 | No `LICENSE` file | root | README declares MIT |
-| E2E duplicates and macOS paths | `tests/e2e/verify.js`, `scrolltest.js` | Byte-identical (`verify`) or identical past the header (`scrolltest`) to their `-run.cjs` twins; `DIST` is hardcoded |
-| `windows.get` failure mounts the sidebar | `shouldMountSidebar` | Intentional fail-open, so a worker error never hides the sidebar everywhere |
+| Duplicate E2E scripts, macOS paths | `tests/e2e/verify.js`, `scrolltest.js` | Identical (`verify`) or near-identical (`scrolltest`) to their `-run.cjs` twins; `DIST` hardcoded |
+| 7 unreferenced pin icons | `icons/apps/` | `example`, `spotify`, `telegram`, `twitch`, `whatsapp`, `youtube`, `youtube-music` ship in the ZIP; usable by typing e.g. `icons/apps/spotify.svg` as an icon URL |
+| Mount check fails open | `shouldMountSidebar` | Intentional: a worker error never hides the sidebar everywhere |
