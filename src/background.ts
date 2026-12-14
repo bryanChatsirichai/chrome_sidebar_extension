@@ -15,12 +15,6 @@ import type { Pin, Settings } from './lib/types';
 
 // --- Extension lifecycle ---
 
-// Allow content scripts to read/write session storage (panel-open state).
-// Re-asserted on every service-worker wake; values persist per browser session.
-void chrome.storage.session
-  ?.setAccessLevel?.({ accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS' })
-  .catch(() => {});
-
 // One-time cleanup of the stale pre-rename session keys (gxPanelOpen /
 // gxPanelPinId); harmless no-op once they are gone.
 void chrome.storage.session?.remove(['gxPanelOpen', 'gxPanelPinId']).catch(() => {});
@@ -103,141 +97,19 @@ chrome.action.onClicked.addListener(async (tab) => {
   await broadcastToAllTabs({ action: 'setSidebarHidden', hidden });
 });
 
-// --- DEBUG: network-level trace for panel embeds ---
-//
-// The parent-side checks cannot distinguish "cross-origin document committed"
-// from "Chrome is showing an error page inside the frame" — both throw
-// SecurityError on location access. These observers see the actual wire
-// traffic: whether the sub_frame request fired, what headers came back
-// (X-Frame-Options / CSP frame-ancestors), and whether Chrome killed it
-// (ERR_BLOCKED_BY_CLIENT = host-page CSP frame-src; ERR_BLOCKED_BY_RESPONSE
-// = XFO/CORP on the response).
+// --- Panel-frame failure forwarding ---
 
-/** Case-insensitive header lookup; `name` must be lowercase. */
-function browserSidebarGetHeader(
-  headers: chrome.webRequest.HttpHeader[] | undefined,
-  name: string
-): string | undefined {
-  return headers?.find((header) => header.name.toLowerCase() === name)?.value;
+/** Is this URL's host (ignoring `www.`) one of the pinned sites? */
+async function browserSidebarIsPinnedHost(url: string): Promise<boolean> {
+  const hostname = new URL(url).hostname.replace(/^www\./, '');
+  const { pins } = (await chrome.storage.sync.get('pins')) as { pins?: Pin[] };
+  return browserSidebarGetPinHostnames(pins ?? []).includes(hostname);
 }
-
-/** DEBUG: log a network event in both the SW console and the tab it happened in. */
-function browserSidebarNetLog(
-  tabId: number | undefined,
-  level: 'log' | 'error',
-  message: string,
-  payload: unknown
-): void {
-  const fn = level === 'error' ? console.error : console.log;
-  fn('[browser-sidebar:net]', message, payload);
-  if (typeof tabId === 'number' && tabId >= 0) {
-    // Best-effort mirror into the page console — no listener = nothing to do.
-    chrome.tabs
-      .sendMessage(tabId, { action: 'netLog', level, messageText: message, payload })
-      .catch(() => {});
-  }
-}
-
-chrome.webRequest.onBeforeRequest.addListener((details) => {
-  if (details.type !== 'sub_frame') {
-    return;
-  }
-  browserSidebarNetLog(details.tabId, 'log', 'sub_frame request STARTED:', {
-    url: details.url,
-    initiator: details.initiator,
-    documentUrl: (details as { documentUrl?: string }).documentUrl,
-    frameId: details.frameId,
-    parentFrameId: details.parentFrameId
-  });
-},
-{ urls: ['<all_urls>'] });
-
-chrome.webRequest.onBeforeSendHeaders.addListener((details) => {
-  if (details.type !== 'sub_frame') {
-    return;
-  }
-  // DEBUG: the Sec-Fetch-* headers the request actually carries. Rule 2 of
-  // embed-bypass.ts should have rewritten them to look like a top-level
-  // navigation — x.com serves its 'Your Request Couldn't be Processed' page
-  // when Sec-Fetch-Dest: iframe survives the rewrite.
-  const get = (name: string) => browserSidebarGetHeader(details.requestHeaders, name) ?? null;
-  browserSidebarNetLog(details.tabId, 'log', 'sub_frame request HEADERS:', {
-    url: details.url,
-    secFetchDest: get('sec-fetch-dest'),
-    secFetchMode: get('sec-fetch-mode'),
-    secFetchSite: get('sec-fetch-site'),
-    secFetchUser: get('sec-fetch-user'),
-    referer: get('referer')
-  });
-},
-{ urls: ['<all_urls>'] }, ['requestHeaders']);
-
-chrome.webRequest.onBeforeRedirect.addListener((details) => {
-  if (details.type !== 'sub_frame') {
-    return;
-  }
-  browserSidebarNetLog(details.tabId, 'log', 'sub_frame REDIRECT:', {
-    url: details.url,
-    redirectUrl: details.redirectUrl,
-    statusCode: details.statusCode,
-    frameId: details.frameId
-  });
-},
-{ urls: ['<all_urls>'] });
-
-chrome.webRequest.onHeadersReceived.addListener((details) => {
-  if (details.type === 'main_frame') {
-    const csp = browserSidebarGetHeader(details.responseHeaders, 'content-security-policy') ?? '';
-    const frameSrc = /frame-src[^;]*/i.exec(csp)?.[0];
-    if (frameSrc) {
-      browserSidebarNetLog(details.tabId, 'log', 'host page CSP:', {
-        url: details.url,
-        frameSrc
-      });
-    }
-    return;
-  }
-
-  if (details.type !== 'sub_frame') {
-    return;
-  }
-
-  // Log EVERY sub_frame response unconditionally — the filter is the thing
-  // we are debugging; if x.com responses disappear, we must see it.
-  const csp = browserSidebarGetHeader(details.responseHeaders, 'content-security-policy') ?? '';
-  browserSidebarNetLog(details.tabId, 'log', 'sub_frame response:', {
-    url: details.url,
-    initiator: details.initiator,
-    frameId: details.frameId,
-    parentFrameId: details.parentFrameId,
-    statusCode: details.statusCode,
-    statusLine: (details as { statusLine?: string }).statusLine,
-    // A partitioned service worker answering from its cache is the known
-    // x.com failure mode — the XFO it serves is intact and DNR never sees
-    // the response to strip it.
-    fromCache: (details as { fromCache?: boolean }).fromCache ?? false,
-    redirected: (details as { redirectUrl?: string }).redirectUrl !== details.url,
-    redirectUrl: (details as { redirectUrl?: string }).redirectUrl,
-    xFrameOptions: browserSidebarGetHeader(details.responseHeaders, 'x-frame-options'),
-    cspFrameAncestors: /frame-ancestors[^;]*/i.exec(csp)?.[0] ?? null,
-    crossOriginResourcePolicy: browserSidebarGetHeader(
-      details.responseHeaders,
-      'cross-origin-resource-policy'
-    )
-  });
-},
-{ urls: ['<all_urls>'] });
 
 chrome.webRequest.onErrorOccurred.addListener((details) => {
   if (details.type !== 'sub_frame') {
     return;
   }
-  browserSidebarNetLog(details.tabId, 'error', 'sub_frame FAILED:', {
-    url: details.url,
-    initiator: details.initiator,
-    frameId: details.frameId,
-    error: details.error
-  });
 
   // Forward real net failures (ERR_BLOCKED_BY_RESPONSE, ERR_CONNECTION_*)
   // to the content script. A blocked frame is indistinguishable from a
@@ -249,14 +121,12 @@ chrome.webRequest.onErrorOccurred.addListener((details) => {
       if (typeof details.tabId !== 'number' || details.tabId < 0) {
         return;
       }
-      const hostname = new URL(details.url).hostname.replace(/^www\./, '');
-      const { pins: pinned } = (await chrome.storage.sync.get('pins')) as { pins?: Pin[] };
       // A panel frame can also be blocked on a host that is not pinned: a
       // pinned site's "Log in" navigates the frame to its auth domain (e.g.
       // chatgpt.com -> auth.openai.com), whose framing headers are not
       // stripped. Forward header blocks on direct children of the page too;
       // the sidebar matches them to its own frames by frameId.
-      const isPinnedHost = browserSidebarGetPinHostnames(pinned ?? []).includes(hostname);
+      const isPinnedHost = await browserSidebarIsPinnedHost(details.url);
       const isBlockedTopLevelChild =
         details.parentFrameId === 0 && /ERR_BLOCKED_BY_(RESPONSE|CSP)/.test(details.error);
       if (!isPinnedHost && !isBlockedTopLevelChild) {
@@ -287,9 +157,7 @@ chrome.webRequest.onCompleted.addListener((details) => {
   }
   void (async () => {
     try {
-      const hostname = new URL(details.url).hostname.replace(/^www\./, '');
-      const { pins: pinned } = (await chrome.storage.sync.get('pins')) as { pins?: Pin[] };
-      if (browserSidebarGetPinHostnames(pinned ?? []).includes(hostname)) {
+      if (await browserSidebarIsPinnedHost(details.url)) {
         return;
       }
       await chrome.tabs.sendMessage(details.tabId, {
@@ -335,7 +203,7 @@ chrome.tabs.onZoomChange.addListener((change) => {
  *   getStorageData / resetStorage
  *
  * Background -> tab messages: setSidebarHidden, pinsUpdated, pageZoomChanged,
- * embedSubFrameFailed, panelFrameBooted, netLog (DEBUG).
+ * embedSubFrameFailed, panelFrameBooted.
  */
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === 'openTab' && message.url) {
@@ -407,11 +275,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // (host-site, site) third-party storage partition serves panel
     // navigations from cache with X-Frame-Options intact — DNR and
     // webRequest never see those responses, so header stripping can't
-    // reach them. VERIFIED on the real profile: only the FULL
-    // browsingData.remove (no origins filter — a different code path than
-    // the origins-scoped one, which leaves partitioned SWs in place)
-    // heals the poisoned partition. Cost: clears every site's SWs, so
-    // this must stay a user-invoked action, never automatic.
+    // reach them. Only the FULL browsingData.remove (no origins filter —
+    // the origins-scoped call leaves partitioned SWs in place) heals the
+    // poisoned partition. Cost: it clears every site's SWs, so the sidebar
+    // runs it at most once per panel open (with a cooldown) or on the
+    // user's Repair & retry click.
     void (async () => {
       try {
         console.warn('[browser-sidebar] Repair: clearing all service workers + cache...');
@@ -442,9 +310,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         }
 
-        console.log('[browser-sidebar] ensureEmbedRules: syncing rules for:', {
-          pins: data.pins.map((pin) => pin.url)
-        });
         await browserSidebarSyncEmbedSupport(data.pins);
         sendResponse({ ok: true });
       } catch (error) {
@@ -455,32 +320,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  if (message.action === 'shouldGuardScroll') {
-    // Sub-frame guard (frameScrollGuard.ts): the frame asks whether its
-    // origin belongs to a pinned site — those embeds get scroll isolation
-    // (overscroll-behavior: contain) so scrolling inside the panel never
-    // chains to the host page.
-    void browserSidebarSenderOriginIsPinned(sender).then((isPinned) =>
-      sendResponse({ ok: isPinned })
-    );
-    return true;
-  }
-
-  if (message.action === 'shouldReportAudio') {
-    // Sub-frame audio reporter (frameAudio.ts): only pinned-origin frames
-    // post audio state to their parent, so unrelated iframes on normal pages
-    // never send the host page unexpected messages.
-    void browserSidebarSenderOriginIsPinned(sender).then((isPinned) =>
-      sendResponse({ ok: isPinned })
-    );
-    return true;
-  }
-
-  if (message.action === 'shouldManageServiceWorkers') {
-    // Sub-frame SW management (frameDiagnostics.ts): pinned-origin frames
-    // keep their (host-site, origin) third-party storage partition free of
-    // service workers — a partitioned SW serves panel navigations from
-    // cache with X-Frame-Options intact, which no other layer can strip.
+  if (
+    message.action === 'shouldGuardScroll' ||
+    message.action === 'shouldReportAudio' ||
+    message.action === 'shouldManageServiceWorkers'
+  ) {
+    // Gates for the scripts that run in every sub-frame on every site. Only
+    // pinned-origin frames (the panel's embeds) get their behaviour, so
+    // unrelated iframes on normal pages are left alone:
+    //  - shouldGuardScroll (frameScrollGuard.ts): overscroll containment, so
+    //    scrolling inside the panel never chains to the host page.
+    //  - shouldReportAudio (frameAudio.ts): audio state posted to the parent.
+    //  - shouldManageServiceWorkers (frameDiagnostics.ts): boot signal and
+    //    removal of partitioned service workers that would serve panel
+    //    navigations from cache with X-Frame-Options intact.
     void browserSidebarSenderOriginIsPinned(sender).then((isPinned) =>
       sendResponse({ ok: isPinned })
     );

@@ -2,20 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { BROWSER_SIDEBAR_DEFAULTS, browserSidebarClamp } from '../lib/defaults';
 import {
   computePinUrlSignature,
+  createCustomPin,
   getCurrentPagePinDefaults,
   getUrlOrigin,
   parsePinUrl,
   reindexPins
 } from '../lib/pin-utils';
 import { browserSidebarRuntimeAlive, browserSidebarSafeSendMessage } from './runtimeGuard';
-import {
-  FRAME_AUDIO_MESSAGE_TYPE,
-  type Pin,
-  type PinFormState,
-  type Settings,
-  type SidebarSide
-} from '../lib/types';
-import { resolveThemeId, type ThemeId } from '../lib/themes';
+import { FRAME_AUDIO_MESSAGE_TYPE, type Pin, type PinFormState, type Settings } from '../lib/types';
+import { resolveThemeId } from '../lib/themes';
 import { IconStrip } from './components/IconStrip';
 import { AppPanel } from './components/AppPanel';
 import { SettingsPanel } from './components/SettingsPanel';
@@ -139,9 +134,6 @@ interface SidebarRuntimeMessage {
   hidden?: boolean;
   pins?: Pin[];
   settings?: Settings;
-  level?: string;
-  messageText?: string;
-  payload?: unknown;
   url?: string;
   error?: string;
   frameId?: number;
@@ -216,7 +208,6 @@ export function SidebarApp({
   const panelOpenRef = useRef(panelOpen);
   const activePinIdRef = useRef(activePinId);
   const pinsRef = useRef(pins);
-  const handlePinClickRef = useRef<(pin: Pin) => void>(() => {});
   // Ref indirection so the runtime-message listener can trigger embed
   // failure without re-registering on every callback identity change.
   const handleEmbedFailureRef = useRef<(pin: Pin, reason: string) => void>(() => {});
@@ -228,9 +219,6 @@ export function SidebarApp({
   const autoRepairAttemptedRef = useRef(false);
   // Global cooldown so repeated failures can never trigger a SW-wipe storm.
   const lastAutoRepairAtRef = useRef(0);
-  // Survives panel close (unlike activePinId): the toolbar toggle reopens
-  // the last-opened pin instead of falling back to the first pin.
-  const lastOpenedPinIdRef = useRef<string | null>(null);
   // Origins whose panel frame has PROVEN it runs scripts (frameDiagnostics
   // boot signal). The only reliable committed-vs-blocked discriminator for
   // cross-origin frames — cleared for a pin's origin right before a fresh
@@ -373,44 +361,6 @@ export function SidebarApp({
   }, []);
 
   /**
-   * DEBUG: snapshot of everything observable about the panel iframe at the
-   * moment of a failure. Cross-origin access throws — those exceptions are
-   * captured too, since a SecurityError on location/document access is
-   * itself diagnostic (the frame committed a real cross-origin document vs.
-   * stayed on an error page).
-   */
-  const collectIframeDiagnostics = useCallback((): Record<string, unknown> => {
-    const frame = iframeRef.current;
-    if (!frame) {
-      return { framePresent: false };
-    }
-
-    const diagnostics: Record<string, unknown> = {
-      framePresent: true,
-      frameSrc: frame.src || '(empty)'
-    };
-
-    try {
-      diagnostics.href = frame.contentWindow?.location?.href ?? '(no location)';
-    } catch (error) {
-      diagnostics.href = '(SecurityError — cross-origin document committed)';
-      diagnostics.hrefError = String(error);
-    }
-
-    try {
-      const doc = frame.contentDocument;
-      diagnostics.readyState = doc?.readyState ?? '(no document)';
-      const text = (doc?.body?.innerText ?? '').trim();
-      diagnostics.bodyTextLength = text.length;
-      diagnostics.bodyTextSnippet = text.slice(0, 200);
-    } catch (error) {
-      diagnostics.documentError = String(error);
-    }
-
-    return diagnostics;
-  }, []);
-
-  /**
    * Strict error-page check. Unlike a broad text scan, it requires either a
    * chrome-error: location or a near-empty body, so live site content (or
    * inline scripts) mentioning phrases like "failed to load" never triggers a
@@ -476,20 +426,11 @@ export function SidebarApp({
     [pins, saveAndBroadcast, settings]
   );
 
-  /** Applies an appearance preset here, then persists and syncs it to every tab. */
-  const changeTheme = useCallback(
-    (theme: ThemeId) => {
-      setSettings((prev) => ({ ...prev, theme }));
-      void saveAndBroadcast(pins, { ...settings, theme }, panelWidth);
-    },
-    [panelWidth, pins, saveAndBroadcast, settings]
-  );
-
-  /** Docks the sidebar to the given window edge here, then persists and syncs it to every tab. */
-  const changeSide = useCallback(
-    (side: SidebarSide) => {
-      setSettings((prev) => ({ ...prev, side }));
-      void saveAndBroadcast(pins, { ...settings, side }, panelWidth);
+  /** Applies a settings change (theme, side) here, then persists and syncs it to every tab. */
+  const changeSettings = useCallback(
+    (patch: Partial<Pick<Settings, 'theme' | 'side'>>) => {
+      setSettings((prev) => ({ ...prev, ...patch }));
+      void saveAndBroadcast(pins, { ...settings, ...patch }, panelWidth);
     },
     [panelWidth, pins, saveAndBroadcast, settings]
   );
@@ -526,13 +467,7 @@ export function SidebarApp({
         return;
       }
 
-      // DEBUG: full trace of why the embed was declared failed.
-      console.error('[browser-sidebar] Embed failure:', {
-        pin,
-        reason,
-        activePinId: activePinIdRef.current,
-        diagnostics: collectIframeDiagnostics()
-      });
+      console.error('[browser-sidebar] Embed failure:', { pin: pin.name, reason });
 
       embedFailureHandledRef.current = true;
       iframeVerifyGenerationRef.current += 1;
@@ -568,7 +503,7 @@ export function SidebarApp({
 
       showFallbackUI(pin);
     },
-    [clearIframeTimer, clearIframeVerifyTimer, clearIframeWatchdog, collectIframeDiagnostics, evictWarmFrame, showFallbackUI]
+    [clearIframeTimer, clearIframeVerifyTimer, clearIframeWatchdog, evictWarmFrame, showFallbackUI]
   );
 
   /**
@@ -648,15 +583,11 @@ export function SidebarApp({
         return;
       }
 
-      console.log('[browser-sidebar] Embed verified, showing panel:', {
-        pin: pin.name,
-        href: getIframeLocationHref()
-      });
       markFrameReady(pin.id);
       showIframeLoaded();
       startIframeWatchdog(pin, generation);
     },
-    [getIframeLocationHref, markFrameReady, showIframeLoaded, startIframeWatchdog]
+    [markFrameReady, showIframeLoaded, startIframeWatchdog]
   );
 
   /**
@@ -666,38 +597,22 @@ export function SidebarApp({
    * chains whenever a newer open/close/failure bumps the counter.
    */
   const verifyIframeEmbed = useCallback(
-    (pin: Pin, attempt = 0, generation = iframeVerifyGenerationRef.current) => {
+    (pin: Pin, generation: number) => {
       if (generation !== iframeVerifyGenerationRef.current) {
-        console.log('[browser-sidebar] Verify skipped: stale generation', { generation });
         return;
       }
 
       const activePin = pins.find((p) => p.id === activePinId);
       if (!panelOpen || activePin?.id !== pin.id || embedFailureHandledRef.current) {
-        console.log('[browser-sidebar] Verify skipped: state changed', {
-          panelOpen,
-          activePinId: activePin?.id,
-          pinId: pin.id,
-          failureHandled: embedFailureHandledRef.current
-        });
         return;
       }
 
       if (isIframeEmbedBlocked()) {
-        console.log('[browser-sidebar] Verify: embed blocked detected (attempt ' + attempt + ')');
         handleEmbedFailure(pin, 'verify: blocked on load');
         return;
       }
 
       const href = getIframeLocationHref();
-
-      console.log('[browser-sidebar] Verify attempt', {
-        attempt,
-        generation,
-        href,
-        pin: pin.name,
-        diagnostics: collectIframeDiagnostics()
-      });
 
       if (href === 'about:blank' || href === '') {
         // A load event fired while the frame is still on about:blank: either
@@ -708,7 +623,7 @@ export function SidebarApp({
         // embeds. Failing fast from here used to misclassify slow-but-healthy
         // embeds (e.g. chatgpt.com) as blocked.
         iframeVerifyTimerRef.current = setTimeout(
-          () => verifyIframeEmbed(pin, attempt + 1, generation),
+          () => verifyIframeEmbed(pin, generation),
           IFRAME_STALL_RETRY_MS
         );
         return;
@@ -729,16 +644,12 @@ export function SidebarApp({
 
         if (Date.now() - verifyStartedAtRef.current < IFRAME_BOOT_GRACE_MS) {
           iframeVerifyTimerRef.current = setTimeout(
-            () => verifyIframeEmbed(pin, attempt + 1, generation),
+            () => verifyIframeEmbed(pin, generation),
             IFRAME_VERIFY_RETRY_MS
           );
           return;
         }
 
-        console.error(
-          '[browser-sidebar] Frame never ran scripts within boot grace — blocked at commit:',
-          { pin: pin.name, url: pin.url }
-        );
         handleEmbedFailure(pin, 'no frame boot signal — blocked at commit');
         return;
       }
@@ -752,7 +663,6 @@ export function SidebarApp({
     },
     [
       activePinId,
-      collectIframeDiagnostics,
       finalizeIframeSuccess,
       getIframeLocationHref,
       handleEmbedFailure,
@@ -769,7 +679,7 @@ export function SidebarApp({
       const generation = iframeVerifyGenerationRef.current;
       verifyStartedAtRef.current = Date.now();
       clearIframeVerifyTimer();
-      verifyIframeEmbed(pin, 0, generation);
+      verifyIframeEmbed(pin, generation);
     },
     [clearIframeVerifyTimer, verifyIframeEmbed]
   );
@@ -780,7 +690,7 @@ export function SidebarApp({
    * which never fires onStartup) the just-woken worker may still be installing
    * them — navigating the panel iframe in that window gets the response served
    * with X-Frame-Options intact ("refused to connect"). Best-effort: on any
-   * messaging failure we still navigate; the 15s load-timeout net guards it.
+   * messaging failure we still navigate; the load-timeout net guards it.
    */
   const ensureEmbedRulesReady = useCallback(async () => {
     // DNR session rules persist for the whole browser session. If we already
@@ -791,25 +701,17 @@ export function SidebarApp({
       signature === embedRulesSignatureRef.current &&
       Date.now() - embedRulesAssertedAtRef.current < EMBED_RULES_CACHE_TTL_MS
     ) {
-      console.log('[browser-sidebar] ensureEmbedRules: cached');
       return;
     }
-    try {
-      const response = await browserSidebarSafeSendMessage<{ ok?: boolean }>({ action: 'ensureEmbedRules' });
-      // DEBUG: the background's answer gates the iframe navigation — its
-      // error payload is the first place a DNR/cookie failure shows up.
-      if (!response?.ok) {
-        console.error('[browser-sidebar] ensureEmbedRules error response:', response);
-      } else {
-        console.log('[browser-sidebar] ensureEmbedRules ok:', response);
-        // Cache only on success — a failed assert must be retried.
-        embedRulesAssertedAtRef.current = Date.now();
-        embedRulesSignatureRef.current = signature;
-      }
-    } catch (error) {
-      // Worker unreachable or extension context invalidated — proceed.
-      console.warn('[browser-sidebar] ensureEmbedRules send failed:', error);
+    // undefined = worker unreachable or extension context invalidated.
+    const response = await browserSidebarSafeSendMessage<{ ok?: boolean }>({ action: 'ensureEmbedRules' });
+    if (!response?.ok) {
+      console.error('[browser-sidebar] ensureEmbedRules failed:', response);
+      return;
     }
+    // Cache only on success — a failed assert must be retried.
+    embedRulesAssertedAtRef.current = Date.now();
+    embedRulesSignatureRef.current = signature;
   }, []);
 
   // ---------------------------------------------------------------------
@@ -843,7 +745,6 @@ export function SidebarApp({
         return; // Malformed pin URL — skip preloading entirely.
       }
       bootedOriginsRef.current.delete(origin);
-      console.log('[browser-sidebar] Preloading pin frame:', pin.name);
       touchWarmFrame({ pinId: pin.id, src: pin.url, nav: nextNav, status: 'loading' });
     },
     [ensureEmbedRulesReady, touchWarmFrame]
@@ -858,13 +759,6 @@ export function SidebarApp({
    */
   const openPanelForPin = useCallback(
     async (pin: Pin) => {
-      console.log('[browser-sidebar] Opening panel for pin:', {
-        pin,
-        activePinId: activePinIdRef.current,
-        panelOpen: panelOpenRef.current
-      });
-
-      lastOpenedPinIdRef.current = pin.id;
       embedFailureHandledRef.current = false;
       // Fresh open = fresh auto-repair budget (the global cooldown still
       // applies — this only re-arms the one-attempt-per-open guard).
@@ -898,13 +792,12 @@ export function SidebarApp({
         const bootOrigin = getUrlOrigin(pin.url);
         const sameOrigin = bootOrigin !== null && bootOrigin === window.location.origin;
         if (sameOrigin || (bootOrigin !== null && bootedOriginsRef.current.has(bootOrigin))) {
-          console.log('[browser-sidebar] Reusing warm frame:', pin.name);
           touchWarmFrame(existing);
           setPanelView('iframe');
           return;
         }
-        console.warn('[browser-sidebar] Warm frame lacks boot proof — re-verifying:', pin.name);
-        // fall through to the loading path below (no remount, just re-verify)
+        // No boot proof: fall through to the loading path below (no
+        // remount, just re-verify).
       }
 
       setPanelView('loading');
@@ -925,7 +818,6 @@ export function SidebarApp({
       // sub_frame request beat rule installation out of a cold worker.
       await ensureEmbedRulesReady();
 
-      console.log('[browser-sidebar] Navigating iframe to:', pin.url);
       const nextNav = (navCounterRef.current.get(pin.id) ?? 0) + 1;
       navCounterRef.current.set(pin.id, nextNav);
       // Fresh navigation: drop any stale boot signal for this origin so a
@@ -963,7 +855,6 @@ export function SidebarApp({
     setPanelView('idle');
     // Clear the active pin so the strip highlight drops with the panel —
     // a closed panel shows no selection; clicking any pin reopens it.
-    // lastOpenedPinIdRef keeps the toolbar-toggle "reopen last pin" behavior.
     setActivePinId(null);
     activePinIdRef.current = null;
     embedFailureHandledRef.current = false;
@@ -1003,29 +894,17 @@ export function SidebarApp({
   const handlePinClick = useCallback(
     (pin: Pin) => {
       clearPreloadHoverTimer();
-      // DEBUG: entry point trace — which pin was clicked and the full state
-      // the click landed on.
-      console.log('[browser-sidebar] Pin clicked:', {
-        pin,
-        activePinId,
-        panelOpen,
-        settingsOpen
-      });
 
       if (settingsOpen) {
         setSettingsOpen(false);
       }
 
       if (activePinId === pin.id && panelOpen) {
-        console.log('[browser-sidebar] Pin click → closing panel (same pin, already open)');
         closePanel();
         return;
       }
 
-      // Note: closing the panel clears activePinId (closePanel), so a
-      // click on a non-open pin always takes the open branch below —
-      // there is no "deselect closed pin" state anymore.
-
+      // closePanel clears activePinId, so any click that gets here opens.
       setActivePinId(pin.id);
       activePinIdRef.current = pin.id;
       void browserSidebarSafeSendMessage({ action: 'saveLastActivePin', pinId: pin.id });
@@ -1040,19 +919,12 @@ export function SidebarApp({
     [activePinId, clearPreloadHoverTimer, closePanel, openPanelForPin, panelOpen, settingsOpen]
   );
 
-  handlePinClickRef.current = handlePinClick;
   handleEmbedFailureRef.current = handleEmbedFailure;
 
   /** iframe onLoad: verify the active frame, or mark a background frame warm. */
   const handleIframeLoad = useCallback(
     (pinId: string) => {
       const pin = pinsRef.current.find((p) => p.id === pinId) ?? null;
-      console.log('[browser-sidebar] iframe onLoad fired:', {
-        pin: pin?.name ?? '(unknown)',
-        pinId,
-        isActive: pinId === activePinIdRef.current,
-        href: getIframeLocationHref()
-      });
       if (!pin) {
         return;
       }
@@ -1064,25 +936,19 @@ export function SidebarApp({
       }
       startIframeVerification(pin);
     },
-    [getIframeLocationHref, markFrameReady, startIframeVerification]
+    [markFrameReady, startIframeVerification]
   );
 
   const handleIframeError = useCallback(
     (pinId: string) => {
       const pin = pinsRef.current.find((p) => p.id === pinId) ?? null;
-      console.error('[browser-sidebar] iframe onError fired:', {
-        pin: pin?.name ?? '(unknown)',
-        pinId,
-        frameSrc: iframeRef.current?.src ?? '(none)',
-        diagnostics: collectIframeDiagnostics()
-      });
       if (pin && pinId === activePinIdRef.current && panelOpenRef.current && !embedFailureHandledRef.current) {
         handleEmbedFailure(pin, 'iframe error event');
       } else if (pin) {
         evictWarmFrame(pinId);
       }
     },
-    [collectIframeDiagnostics, evictWarmFrame, handleEmbedFailure]
+    [evictWarmFrame, handleEmbedFailure]
   );
 
   /**
@@ -1100,7 +966,6 @@ export function SidebarApp({
           console.error('[browser-sidebar] Repair failed:', response);
           return false;
         }
-        console.log('[browser-sidebar] Repair complete, retrying embed:', pin.name);
         evictWarmFrame(pin.id);
         setActivePinId(pin.id);
         activePinIdRef.current = pin.id;
@@ -1130,10 +995,6 @@ export function SidebarApp({
     if (!pin || repairInProgress) {
       return;
     }
-    console.warn('[browser-sidebar] Manual repair requested for:', {
-      pin: pin.name,
-      url: pin.url
-    });
     await repairAndRetry(pin);
   }, [fallbackPin, getActivePin, repairAndRetry, repairInProgress]);
 
@@ -1215,16 +1076,7 @@ export function SidebarApp({
       return;
     }
 
-    const nextPins = [
-      ...pins,
-      {
-        id: `custom-${Date.now()}`,
-        name: defaults.name,
-        url: parsedUrl.href,
-        iconUrl: defaults.iconUrl,
-        order: pins.length
-      }
-    ];
+    const nextPins = [...pins, createCustomPin(defaults.name, parsedUrl.href, defaults.iconUrl, pins.length)];
 
     resetPinForm();
     setPins(nextPins);
@@ -1260,16 +1112,7 @@ export function SidebarApp({
         );
         reloadActivePanel = activePinId === editingPinId && panelOpen;
       } else {
-        nextPins = [
-          ...pins,
-          {
-            id: `custom-${Date.now()}`,
-            name,
-            url: parsedUrl.href,
-            iconUrl,
-            order: pins.length
-          }
-        ];
+        nextPins = [...pins, createCustomPin(name, parsedUrl.href, iconUrl, pins.length)];
       }
 
       resetPinForm();
@@ -1601,26 +1444,12 @@ export function SidebarApp({
       _sender: chrome.runtime.MessageSender,
       sendResponse: (response?: unknown) => void
     ) => {
-      if (message.action === 'netLog') {
-        // DEBUG: mirror of background webRequest observations — see background.ts.
-        const fn = message.level === 'error' ? console.error : console.log;
-        fn('[browser-sidebar:net]', message.messageText, message.payload);
-      }
-
       if (message.action === 'embedSubFrameFailed' && typeof message.url === 'string') {
         // The background saw the sub_frame navigation fail at the network
         // layer (e.g. net::ERR_BLOCKED_BY_RESPONSE). The in-page verification
         // cannot detect this on its own: a blocked frame and a committed
         // cross-origin document are indistinguishable from the parent
         // (SecurityError on location, no contentDocument either way).
-        console.error('[browser-sidebar] Background reported sub_frame failure:', {
-          url: message.url,
-          error: message.error,
-          frameId: message.frameId,
-          activePinId: activePinIdRef.current,
-          panelOpen: panelOpenRef.current
-        });
-
         const failedOrigin = getUrlOrigin(message.url);
         const affectedPin = pinsRef.current.find(
           (pin) => failedOrigin !== null && getUrlOrigin(pin.url) === failedOrigin
@@ -1662,32 +1491,12 @@ export function SidebarApp({
           if (typeof message.frameId === 'number') {
             panelFrameOriginsRef.current.set(message.frameId, origin);
           }
-          console.log('[browser-sidebar] Frame booted (scripts running):', origin);
         }
       }
 
       if (message.action === 'setSidebarHidden') {
         setSidebarHidden(Boolean(message.hidden));
         sendResponse({ ok: true, hidden: Boolean(message.hidden) });
-      }
-
-      if (message.action === 'togglePanel') {
-        if (panelOpenRef.current) {
-          closePanel();
-        } else {
-          setPins((currentPins) => {
-            // activePinId is cleared on close — fall back to the last
-            // OPENED pin so the toolbar toggle reopens what you had, not
-            // the first pin in the strip.
-            const pin =
-              currentPins.find((p) => p.id === lastOpenedPinIdRef.current) ?? currentPins[0];
-            if (pin) {
-              handlePinClickRef.current(pin);
-            }
-            return currentPins;
-          });
-        }
-        sendResponse({ ok: true, panelOpen: panelOpenRef.current });
       }
 
       if (message.action === 'pinsUpdated') {
@@ -1730,21 +1539,12 @@ export function SidebarApp({
         sendResponse({ ok: true });
       }
 
-      if (message.action === 'getState') {
-        sendResponse({
-          panelOpen: panelOpenRef.current,
-          activePinId: activePinIdRef.current,
-          sidebarHidden,
-          panelWidth
-        });
-      }
-
       return false;
     };
 
     chrome.runtime.onMessage.addListener(listener);
     return () => chrome.runtime.onMessage.removeListener(listener);
-  }, [closePanel, handleOffSiteBlocked, openPanelForPin, panelWidth, sidebarHidden, updateWarmFrames]);
+  }, [closePanel, handleOffSiteBlocked, panelWidth, updateWarmFrames]);
 
   // Keep the single iframeRef pointed at the ACTIVE pin's frame element —
   // verification, diagnostics, and the resize lock all use it.
@@ -1958,8 +1758,8 @@ export function SidebarApp({
           setPageResizeActive(false);
           commitPanelWidth(width);
         }}
-        onThemeChange={changeTheme}
-        onSideChange={changeSide}
+        onThemeChange={(theme) => changeSettings({ theme })}
+        onSideChange={(side) => changeSettings({ side })}
         onReset={() => void handleReset()}
       />
     </div>

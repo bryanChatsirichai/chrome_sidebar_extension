@@ -3,21 +3,21 @@
 Users install from a ZIP on [GitHub Releases](https://github.com/bryanChatsirichai/chrome_operaGX_sidebar_extension/releases). **Pushing a `v*` tag builds and publishes it**; `dist/` and ZIPs are never committed.
 
 > **Key points**
-> - **Bump `version` in `manifest.json` before tagging.** CI names the ZIP from the manifest and does **not** check it against the tag: tag `v0.2.8` with manifest `0.2.7` ships `browser-sidebar-v0.2.7.zip`. `package.json`'s version is unused.
+> - **Bump `version` in `manifest.json` before tagging.** CI names the ZIP from the manifest and does **not** check it against the tag: tag `v0.2.9` with manifest `0.2.8` ships `browser-sidebar-v0.2.8.zip`. `package.json`'s version is unused.
 > - **The tagged commit must be on `main`**, or the workflow fails.
 > - **CI runs no tests**, only typecheck and build. Run the [manual checklist](IMPLEMENTATION.md#manual-test-checklist) first.
 
 ## Publish a new version
 
-1. On a branch, bump `"version"` in `manifest.json` (e.g. `0.2.8`) and merge to `main` via PR.
+1. On a branch, bump `"version"` in `manifest.json` (e.g. `0.2.9`) and merge to `main` via PR.
 2. Tag the merged commit and push the tag:
    ```bash
    git checkout main && git pull
-   git tag v0.2.8
-   git push origin v0.2.8
+   git tag v0.2.9
+   git push origin v0.2.9
    ```
 3. Watch **Build and release extension** in the **Actions** tab (about a minute).
-4. Check [Releases](https://github.com/bryanChatsirichai/chrome_operaGX_sidebar_extension/releases) for `browser-sidebar-v0.2.8.zip`.
+4. Check [Releases](https://github.com/bryanChatsirichai/chrome_operaGX_sidebar_extension/releases) for `browser-sidebar-v0.2.9.zip`.
 
 Link users to `…/releases/latest`. ZIP names are versioned, so there is no stable `/latest/download/<file>` URL.
 
@@ -34,15 +34,15 @@ Link users to `…/releases/latest`. ZIP names are versioned, so there is no sta
 
 ## Rebuilding an existing version
 
-Pushing to `main` rebuilds nothing, and **Re-run** in Actions rebuilds the **old** tagged commit. **Prefer a patch bump** (`0.2.8` → `0.2.9`): no tag rewriting, and users can tell builds apart.
+Pushing to `main` rebuilds nothing, and **Re-run** in Actions rebuilds the **old** tagged commit. **Prefer a patch bump** (`0.2.9` → `0.2.10`): no tag rewriting, and users can tell builds apart.
 
 To keep the same version, move the tag (owner only):
 
 ```bash
-git tag -d v0.2.8
-git push origin :refs/tags/v0.2.8
-git tag v0.2.8          # on the new commit on main
-git push origin v0.2.8
+git tag -d v0.2.9
+git push origin :refs/tags/v0.2.9
+git tag v0.2.9          # on the new commit on main
+git push origin v0.2.9
 ```
 
 The release ZIP is replaced, so earlier downloaders have a different build under the same version.

@@ -39,7 +39,8 @@ git tag v9.9.9 && git push origin v9.9.9
 
 ## PR review workflow
 
-`.github/workflows/pr-review.yml` posts LLM reviews on same-repo PRs (fork PRs are skipped) by calling the reusable workflow in `bryanChatsirichai/github_agentic_pr_reviewer`.
+`.github/workflows/pr-review.yml` posts LLM reviews on same-repo PRs (fork PRs are skipped) by calling the reusable workflow in `bryanChatsirichai/github_agentic_pr_reviewer`. It runs on PR open/update, or manually as a smoke test (**Run workflow**, available once the file is on `main`).
 
-- Requires the `MODEL_PROVIDER` Actions variable (`google` | `openai` | `claude`) and the matching API-key secret. Model and log-level variables are optional.
+- **Off by default:** it runs only when the Actions variable `PR_REVIEW_ENABLED` is `on`.
+- Requires the `MODEL_PROVIDER` variable (`google` | `openai` | `claude`) and the matching secret (`GOOGLE_API_KEY`, `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`). `GOOGLE_MODEL` / `OPENAI_MODEL` / `CLAUDE_MODEL` and `LOG_LEVEL` are optional.
 - **The `@main` ref pins only the workflow YAML.** The reviewer code that receives the API key is checked out at `main`, so it always tracks that repository's latest commit.

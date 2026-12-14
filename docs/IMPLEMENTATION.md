@@ -66,7 +66,7 @@ flowchart TB
     FA[frameAudio.ts]
   end
   subgraph sw [background.ts service worker]
-    BG[Message router + webRequest observers] --> EB[lib/embed-bypass.ts]
+    BG[Message router + webRequest failure forwarding] --> EB[lib/embed-bypass.ts]
     BG --> CA[lib/cookie-auth.ts]
     BG --> ST[lib/storage.ts]
   end
@@ -87,7 +87,7 @@ flowchart TB
 | Path | Role |
 |------|------|
 | `manifest.json` | MV3 config. **Source of truth for the version** |
-| `src/background.ts` | Service worker: message router, embed-support sync, toolbar toggle, zoom relay, partition repair, `webRequest` observers |
+| `src/background.ts` | Service worker: message router, embed-support sync, toolbar toggle, zoom relay, partition repair, `webRequest` failure forwarding |
 | **Top-frame content script** | |
 | `src/content/main.tsx` | Entry: mount check, page-shift CSS, `#browser-sidebar-host` + closed shadow root, React mount |
 | `src/content/SidebarApp.tsx` | Root component; owns all sidebar state (panel, warm frames, verification, pins, theme, resize, zoom, audio) |
@@ -100,7 +100,7 @@ flowchart TB
 | `src/content/page-shift.module.scss` | Global page styles: `html` margin, `--browser-sidebar-shift`, transitions |
 | **Subframe content scripts** | |
 | `src/content/frameScrollGuard.ts` | Scroll isolation for pinned embeds |
-| `src/content/frameDiagnostics.ts` | Boot signal, partitioned-SW cleanup, DEBUG diagnostics |
+| `src/content/frameDiagnostics.ts` | Boot signal, partitioned-SW cleanup |
 | `src/content/frameAudio.ts` | Reports audible/silent to the parent for the audio badge |
 | **Shared library** (`src/lib/`) | |
 | `types.ts`, `defaults.ts`, `themes.ts` | Types, layout limits + default pins/settings, theme ids |
@@ -163,7 +163,7 @@ All keys live in **`chrome.storage.sync`**, so they follow the user across devic
 | `windows` | Only `normal` windows get a sidebar (`shouldMountSidebar`) |
 | `cookies` | SameSite relaxation (§6, layer 3) |
 | `declarativeNetRequestWithHostAccess` | Header stripping and `Sec-Fetch-*` rewrite (§6, layers 1–2) |
-| `webRequest` | Forwarding `sub_frame` failures; DEBUG network trace |
+| `webRequest` | Forwarding `sub_frame` failures |
 | `browsingData` | Partition repair (§6, layer 4) |
 | `host_permissions: <all_urls>` | Content scripts everywhere; required by DNR, cookies and `webRequest` |
 
@@ -178,20 +178,22 @@ All keys live in **`chrome.storage.sync`**, so they follow the user across devic
 3. Re-check for the host (it may have appeared during the round trip), inject page-shift CSS, attach a **closed** shadow root to `#browser-sidebar-host` on `<html>`, render `SidebarApp`.
 
 ```
-.sidebar-root[data-theme]     (.hidden, .resizing)
+.sidebar-root[data-theme]     (.side-right, .hidden, .resizing)
 ├── .reload-notice            extension context died (§5.9)
 ├── IconStrip                 pin buttons, .pin-audio-badge, gear
 ├── AppPanel (.open)          overlays the page
 │   ├── .panel-header         title, refresh, close
 │   └── .panel-body           .loading-view, .panel-iframe ×N, .fallback-view, .resize-handle
-└── SettingsPanel (.open)     theme grid, pin list, current-page card, add/edit form, width, reset
+└── SettingsPanel (.open)     theme grid, position, pin list, current-page card, add/edit form, width, reset
 ```
 
 `SidebarApp.tsx` is split into labelled sections: warm frames → timers and iframe inspection → embed verification → panel open/close/preload → strip and iframe events → settings and pins → resize → effects.
 
-### 5.2 Themes
+### 5.2 Themes and sidebar position
 
-Each preset is a `[data-theme='<id>']` block of CSS custom properties in `sidebar.module.scss`; Crimson is the base and also applies with no `data-theme`. **Every colour resolves to a theme token**, so switching is one attribute change. `themes.ts` holds only ids and names; each settings swatch carries its own `data-theme` to preview real colours. Theme changes go through `saveAndBroadcast()` (§5.10). The options page has no theme picker but preserves the stored theme.
+Each preset is a `[data-theme='<id>']` block of CSS custom properties in `sidebar.module.scss`; Crimson is the base and also applies with no `data-theme`. **Every colour resolves to a theme token**, so switching is one attribute change. `themes.ts` holds only ids and names; each settings swatch carries its own `data-theme` to preview real colours. **Sidebar position** (`settings.side`) adds `.side-right` to the root: `row-reverse` puts the strip on the right edge and the panels to its left, with borders, the active-pin marker and the resize handle mirrored. The page side is handled by `browser-sidebar-right` (§5.3).
+
+Both settings go through `changeSettings()` → `saveAndBroadcast()` (§5.10), so every tab follows. The options page has neither picker but preserves the stored values.
 
 ### 5.3 Page layout and fixed-element shift
 
@@ -202,11 +204,12 @@ Each preset is a `[data-theme='<id>']` block of CSS custom properties in `sideba
 | `browser-sidebar-strip-visible` | strip only | strip width |
 | `browser-sidebar-open` | panel or settings open | strip width |
 | `browser-sidebar-hidden` | hidden via toolbar | `0` |
+| `browser-sidebar-right` (extra) | `settings.side === 'right'` | moves the shift from `margin-left` to `margin-right` |
 | `browser-sidebar-resizing` (extra) | live width gesture | disables the 0.2s transitions |
 
 `--browser-sidebar-strip-width` / `--browser-sidebar-panel-width` are written on both `documentElement` and the sidebar root, because both sides of the shadow boundary read them.
 
-`html { margin-left }` doesn't move viewport-anchored elements (`position: fixed`, or `absolute` against the initial containing block, e.g. YouTube's `ytd-app`). `fixedShift.ts` handles those:
+The page margin doesn't move viewport-anchored elements (`position: fixed`, or `absolute` against the initial containing block, e.g. YouTube's `ytd-app`). `fixedShift.ts` handles those:
 
 - Elements whose left edge is under the strip get `translate: var(--browser-sidebar-shift)` (the standalone property, so the site's `transform` is untouched); full-viewport-width bars also get a reduced `width`. Originals are saved for release; descendants of a managed element are skipped.
 - **Right-docked** (`html.browser-sidebar-right`, page shift via `margin-right`): mirrored. Elements whose right edge (measured against `clientWidth`, i.e. left of the page scrollbar, where the strip also sits) is under the strip get `translate: calc(shift * -1)`; full-width bars only get the reduced `width`.
@@ -251,7 +254,7 @@ Up to **`WARM_FRAME_LIMIT` (4)** panel iframes stay mounted; each is a live rend
 
 ### 5.8 Panel animation and dismissal
 
-`.app-panel` animates `width` (open 0.22s, close 0.18s; none under `prefers-reduced-motion`). **Header and body keep the full panel width and are clipped**, a curtain reveal; tracking the animated width would re-lay out the embed every frame. While closing, `AppPanel` keeps the last frame visible (`closingPinId`).
+`.app-panel` animates `width` (open 0.22s, close 0.18s; none under `prefers-reduced-motion`). **Header and body keep the full panel width and are clipped**, a curtain reveal; tracking the animated width would re-lay out the embed every frame. When right-docked, `align-items: flex-end` keeps the contents anchored to the strip side. While closing, `AppPanel` keeps the last frame visible (`closingPinId`).
 
 The panel or settings closes on: the same pin again, ✕, the gear (swaps to settings), a click anywhere on the page (capture-phase document listener), **leaving the tab** (`visibilitychange`), and **Open in new tab**. Closing settings by any path discards a half-filled form.
 
@@ -279,7 +282,7 @@ Panel iframes use `sandbox="allow-scripts allow-same-origin allow-forms allow-po
 
 **Fallback actions:** **Open in new tab** opens the URL next to the source tab (`index + 1`, `openerTabId`) and closes the panel. **Repair & retry** runs `repairEmbedPartition`, evicts the frame and cold-opens.
 
-**Settings:** appearance, **Pin current page** (one click from `getCurrentPagePinDefaults()`, rejects duplicate URLs) or **Edit before adding**, **+ Add website** (manual form, no duplicate check), edit/delete, drag-to-reorder (strip too), width slider, reset. **Every change goes through `saveAndBroadcast()`**: a sync-storage write, then `broadcastPinsUpdated`, which pushes `pinsUpdated` to all tabs and re-syncs embed support. The options page offers the same except theme and pin-current-page.
+**Settings:** theme, sidebar position, **Pin current page** (one click from `getCurrentPagePinDefaults()`, rejects duplicate URLs) or **Edit before adding**, **+ Add website** (manual form, no duplicate check), edit/delete, drag-to-reorder (strip too), width slider, reset. **Every change goes through `saveAndBroadcast()`**: a sync-storage write, then `broadcastPinsUpdated`, which pushes `pinsUpdated` to all tabs and re-syncs embed support. The options page offers the same except theme, position and pin-current-page.
 
 **Toolbar icon:** toggles `sidebarHidden`, messages the clicked tab, then broadcasts to all tabs. A tab without the content script gets `content_scripts[0]` injected. Non-`http(s)` tabs are skipped.
 
@@ -385,7 +388,6 @@ A just-woken worker may still be installing rules when the panel navigates, so *
 | `pageZoomChanged` | `tabs.onZoomChange` | Update zoom compensation |
 | `panelFrameBooted` | relay | Record a booted origin and `frameId` |
 | `embedSubFrameFailed` | `webRequest` | Network or HTTP embed failure |
-| `netLog` | `webRequest` trace | DEBUG: mirror traces into the tab console |
 
 **Adding an action:** handle it in `background.ts` `onMessage` (return `true` if async), send it with `browserSidebarSafeSendMessage` or handle it in the `SidebarApp` listener, then update these tables and the protocol comment above the background `onMessage`.
 
@@ -434,6 +436,7 @@ A just-woken worker may still be installing rules when the panel navigates, so *
 | Task | How |
 |------|-----|
 | Add a default pin | Append to `DEFAULT_PINS` in `lib/defaults.ts`, add an SVG under `icons/apps/`. Existing installs get it only via reset |
+| Add a setting | Field in `Settings` (`lib/types.ts`) + default in `DEFAULT_SETTINGS` (storage reads merge defaults under stored values, so older installs get it). Persist via `changeSettings()` in `SidebarApp`; add the control to `SettingsPanel` |
 | Add a theme | `{ id, name }` in `THEME_PRESETS` + a `[data-theme='<id>']` block in `sidebar.module.scss`. Use tokens, never literal colours |
 | Strip another header | Add to `HEADERS_TO_STRIP` in `lib/embed-bypass.ts`. Keep it conservative: it applies to every pinned domain |
 | Change layout sizes | `BROWSER_SIDEBAR_DEFAULTS`; both width sliders read the min/max. The SCSS files hold fallback values for the CSS variables |
@@ -447,20 +450,20 @@ A just-woken worker may still be installing rules when the panel navigates, so *
 
 ### Logs
 
-**DEBUG logging ships unconditionally**: every `sub_frame` request on every page is traced, and `frameDiagnostics.ts` logs in every frame.
+Only warnings and errors are logged, all prefixed `[browser-sidebar]`:
 
-| Console | Prefixes |
-|---------|----------|
-| Service worker (extension card → **Service worker**) | `[browser-sidebar]` rule/cookie sync, repair; `[browser-sidebar:net]` traces |
-| Tab | `[browser-sidebar]` verification and `Embed failure:`; `[browser-sidebar:net]` mirror; `[browser-sidebar:frame <host>]` |
+| Console | What appears |
+|---------|--------------|
+| Service worker (extension card → **Service worker**) | Rule/cookie sync failures, repair, `ensureEmbedRules failed` |
+| Tab | `Embed failure:` (pin + reason), `Auto-repairing embed partition`, `Panel frame left the pinned site and was blocked`, `ensureEmbedRules failed`, `Repair failed` |
 
 Reload the extension after manifest or permission changes; open tabs show the reload notice until refreshed.
 
 ### A site won't embed
 
-1. **`[browser-sidebar:net]`:** did the request fire? Are `xFrameOptions` / `cspFrameAncestors` still present? `fromCache: true` with XFO intact means a poisoned SW partition: **Repair & retry**.
-2. **`Syncing embed bypass rules for domains:`** Is the frame's final domain (after redirects) listed? `Panel frame left the pinned site and was blocked` is the expected off-site case.
-3. **`Embed failure:`** SecurityError with no boot signal within 2s means JS/server-side anti-framing; the fallback is correct.
+1. **Tab DevTools → Network** (panel requests appear there): did the frame request fire, and does its response still carry `X-Frame-Options` / CSP `frame-ancestors`? A response served by a service worker with those headers intact means a poisoned SW partition: **Repair & retry**.
+2. **Did the frame redirect to another domain?** Rules only cover pinned hostnames. `Panel frame left the pinned site and was blocked` is the expected off-site case.
+3. **`Embed failure:` reason.** `no frame boot signal` means the frame never ran scripts within 2s (blocked at commit, or JS/server-side anti-framing); the fallback is correct.
 4. Fallback instantly on a working site: check `EMBED_BLOCKED_PATTERN` isn't matching real page text.
 
 ### Manual test checklist
@@ -478,6 +481,7 @@ Reload the extension after manifest or permission changes; open tabs show the re
 | Scroll an embed past its end | Page doesn't scroll |
 | Drag resize / slider | Smooth; embed reflows once; other tabs follow |
 | Change theme | All tabs switch; options-page save keeps it |
+| Sidebar position → Right | Strip on the right edge, panel opens leftward, drag-resize grows leftward; page scrollbar stays usable; all tabs follow |
 | Ctrl +/- | Sidebar keeps its physical size |
 | Pin current page | Added with title + favicon |
 | Close settings mid-form | Form empty on reopen |
@@ -487,9 +491,25 @@ Reload the extension after manifest or permission changes; open tabs show the re
 
 ### E2E scripts
 
-`tests/e2e/` holds ad-hoc Playwright scripts that load `dist/` into Chromium against local pages (`test.html`, `scroll.html`): `verify-run.cjs` (page and fixed-element shift), `scrolltest-run.cjs` (scroll isolation), `dragtest.cjs` (strip reorder), `zoomtest.cjs` (zoom), `yt-diagnostic.cjs` (YouTube layout), `probe.js` (ad-hoc).
+`tests/e2e/` holds ad-hoc Playwright scripts that load `dist/` into Playwright's Chromium:
 
-To run one: `npm run build`, `npm install --no-save playwright-core`, edit the hardcoded macOS `DIST` path at the top, then `node tests/e2e/<script>`. **They are not in `package.json` or CI**, and none cover themes or the audio badge.
+| Script | Checks |
+|--------|--------|
+| `verify-run.cjs` | Page and fixed-element shift (`test.html`) |
+| `scrolltest-run.cjs` | Scroll isolation (`scroll.html`) |
+| `dragtest.cjs` | Strip drag-to-reorder |
+| `zoomtest.cjs` | Zoom compensation |
+| `yt-diagnostic.cjs` | YouTube layout |
+| `probe.js` | Layout on live sites (YouTube, ChatGPT, X, GitHub, Reddit) |
+
+To run one:
+
+1. `npm run build`
+2. `npm install --no-save playwright-core`, then `npx playwright-core install chromium`. They load the extension with `--load-extension`, which branded Chrome builds ignore, so use Playwright's Chromium.
+3. Edit the hardcoded macOS `DIST` and profile paths at the top of the script.
+4. `node tests/e2e/<script>`
+
+**They are not in `package.json` or CI**, and none cover themes, sidebar position or the audio badge.
 
 ---
 
@@ -499,13 +519,9 @@ Not fixed; listed so they aren't rediscovered.
 
 | Item | Where | Notes |
 |------|-------|-------|
-| Dead `togglePanel` / `getState` handlers | `SidebarApp.tsx` message effect | Nothing sends them; `lastOpenedPinIdRef` exists only for `togglePanel` |
 | `lastActivePinId` never effectively read | `saveLastActivePin`, `handleReset` | A sync write per pin click; the one read is immediately cleared by `closePanel()` |
-| Stale comment: repair "must stay user-invoked, never automatic" | `background.ts`, `repairEmbedPartition` | Contradicted by auto-repair (§6, layer 4) |
-| Stale `storage.session.setAccessLevel` call "for panel-open state" | `background.ts` top | Session storage is unused |
-| DEBUG logging always on | `background.ts`, `frameDiagnostics.ts` | Consider a build flag |
-| `package.json` version 0.1.0 ≠ manifest 0.2.7 | root | Only the manifest version is used |
+| `package.json` version stays 0.1.0 | root | Only the manifest version is used; see [RELEASE.md](RELEASE.md) |
 | No `LICENSE` file | root | README declares MIT |
-| Duplicate E2E scripts, macOS paths | `tests/e2e/verify.js`, `scrolltest.js` | Identical (`verify`) or near-identical (`scrolltest`) to their `-run.cjs` twins; `DIST` hardcoded |
+| E2E scripts hardcode macOS paths | `tests/e2e/*` | `DIST` and profile paths at the top of each script |
+| `frameDiagnostics.ts` name is outdated | `src/content/` | It now only sends the boot signal and clears service workers. Renaming means updating the manifest and these docs |
 | 7 unreferenced pin icons | `icons/apps/` | `example`, `spotify`, `telegram`, `twitch`, `whatsapp`, `youtube`, `youtube-music` ship in the ZIP; usable by typing e.g. `icons/apps/spotify.svg` as an icon URL |
-| Mount check fails open | `shouldMountSidebar` | Intentional: a worker error never hides the sidebar everywhere |

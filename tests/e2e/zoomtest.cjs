@@ -78,7 +78,7 @@ async function setTabZoom(zoom) {
     ],
   });
 
-  // Determinism guard (see verify.js): never let lastActivePinId point at slot 0.
+  // Determinism guard (see verify-run.cjs): never let lastActivePinId point at slot 0.
   {
     const worker = ctx.serviceWorkers()[0] ?? (await ctx.waitForEvent('serviceworker'));
     const extId = new URL(worker.url()).host;

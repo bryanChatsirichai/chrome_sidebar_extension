@@ -893,22 +893,6 @@ $browser-sidebar-danger-bg: var(--bs-danger-bg);
     text-align: right;
   }
 
-  .settings-label {
-    font-size: 12px;
-    color: $browser-sidebar-text-soft;
-    margin-top: 4px;
-  }
-
-  .settings-select {
-    width: 100%;
-    padding: 8px 10px;
-    border: 1px solid $browser-sidebar-surface;
-    border-radius: 6px;
-    background: $browser-sidebar-bg-panel;
-    color: $browser-sidebar-text;
-    font-size: 12px;
-  }
-
   .panel-header {
     display: flex;
     align-items: center;
