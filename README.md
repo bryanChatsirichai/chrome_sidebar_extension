@@ -10,10 +10,10 @@ A Chrome extension that adds a sidebar to every website: a slim icon strip on th
 - **Embeds sites that normally refuse it**, such as X, Instagram, Messenger, ChatGPT and Claude, signed in with your normal browser session.
 - **Instant switching:** the four most recent apps stay loaded, and hovering an icon preloads it.
 - **Audio badge** on an app playing sound in the background.
+- **Left or right side:** dock the sidebar to either window edge; the panel opens toward the page.
 - **Resizable panel**, width synced across tabs.
 - **Stays out of the way:** the page shifts clear of the strip, scrolling an app never scrolls the page, and the sidebar ignores page zoom.
 - **One-click pinning** of the current page; edit, reorder and delete in settings.
-- **Left or right side:** dock the sidebar to either edge of the window; the panel opens toward the page.
 - **Six themes:** Crimson (default), Ultraviolet, Rose Quartz, Ocean, Toxic, Light.
 - **Synced** pins and settings across your Chrome profile.
 
@@ -22,7 +22,7 @@ A Chrome extension that adds a sidebar to every website: a slim icon strip on th
 1. Download **browser-sidebar-vX.Y.Z.zip** from [Releases](https://github.com/bryanChatsirichai/chrome_operaGX_sidebar_extension/releases/latest) and **extract it** (Chrome can't load the ZIP).
 2. Open `chrome://extensions` and turn on **Developer mode**.
 3. Click **Load unpacked** and select **the folder that directly contains `manifest.json`**.
-4. Visit any website; the strip appears on the left. To move it to the right, choose **Settings → Sidebar position → Right**.
+4. Visit any website; the strip appears on the left edge.
 
 **To update:** extract the new ZIP over the old folder, click **Reload** on the extension card, then refresh open tabs. Pins and settings are kept.
 
@@ -34,9 +34,13 @@ A Chrome extension that adds a sidebar to every website: a slim icon strip on th
 | Refresh an app | Refresh button in the panel header |
 | Resize the panel | Drag its outer edge (the one facing the page), or the slider in settings |
 | Hide / show the sidebar on all tabs | Click the extension's toolbar icon |
-| Settings | Gear at the bottom of the strip: theme, sidebar position (left / right), **Pin current page**, add / edit (✎) / delete (✕) / drag to reorder, width, **Reset to defaults** |
+| Move the sidebar to the right edge | **Settings → Sidebar position → Right** |
+| Pin the page you're on | **Settings → Pin current page** |
+| Add, edit (✎), delete (✕) or reorder pins | In settings; drag icons in the strip or the list to reorder |
+| Change theme or panel width | In settings |
+| Start over | **Settings → Reset to defaults** (replaces your pins) |
 
-The options page (right-click the toolbar icon → **Options**) manages pins and width, but has no theme or position picker.
+Settings open from the gear at the bottom of the strip. The options page (right-click the toolbar icon → **Options**) manages pins and width only.
 
 ## Troubleshooting
 

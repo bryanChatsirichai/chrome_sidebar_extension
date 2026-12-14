@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BROWSER_SIDEBAR_DEFAULTS, browserSidebarGetDefaultStorageData } from '../lib/defaults';
-import { parsePinUrl, reindexPins, resolveIconUrl } from '../lib/pin-utils';
+import { createCustomPin, parsePinUrl, reindexPins, resolveIconUrl } from '../lib/pin-utils';
 import type { Pin, Settings } from '../lib/types';
 
 /**
@@ -92,16 +92,7 @@ export function PopupApp() {
             : pin
         );
       } else {
-        nextPins = [
-          ...pins,
-          {
-            id: `custom-${Date.now()}`,
-            name,
-            url: parsedUrl.href,
-            iconUrl,
-            order: pins.length
-          }
-        ];
+        nextPins = [...pins, createCustomPin(name, parsedUrl.href, iconUrl, pins.length)];
       }
 
       resetPinForm();

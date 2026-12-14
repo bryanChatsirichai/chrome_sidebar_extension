@@ -1,6 +1,7 @@
 /**
  * Pure helpers shared by the content script, options page, and service worker.
  */
+import type { Pin } from './types';
 
 const resolvedIconUrlCache = new Map<string, string>();
 
@@ -29,6 +30,11 @@ export function resolveIconUrl(iconUrl: string): string {
   } catch {
     return '';
   }
+}
+
+/** A user-added pin appended at `order`. The timestamp id never collides with default pin ids. */
+export function createCustomPin(name: string, url: string, iconUrl: string, order: number): Pin {
+  return { id: `custom-${Date.now()}`, name, url, iconUrl, order };
 }
 
 /** Parses and validates a user-entered pin URL. Returns null when invalid. */
