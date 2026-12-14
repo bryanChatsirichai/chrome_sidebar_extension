@@ -151,6 +151,48 @@ $browser-sidebar-danger-bg: var(--bs-danger-bg);
     display: flex;
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     pointer-events: none;
+    // Origin of the zoom counter-scale (setSidebarZoomFactor): the docked
+    // edge's top corner, so the scaled root stays flush with the window edge.
+    transform-origin: 0 0;
+  }
+
+  // Right-docked: the strip sits on the right window edge and the panels
+  // open leftward from it. Everything below mirrors the left-docked layout.
+  .sidebar-root.side-right {
+    left: auto;
+    right: 0;
+    flex-direction: row-reverse;
+    transform-origin: 100% 0;
+  }
+
+  .sidebar-root.side-right .icon-strip,
+  .sidebar-root.side-right .app-panel,
+  .sidebar-root.side-right .settings-panel {
+    border-right: none;
+    border-left: 1px solid $browser-sidebar-border;
+  }
+
+  // Curtain reveal from the strip side: the full-width contents stay
+  // anchored to the strip while the panel grows leftward.
+  .sidebar-root.side-right .app-panel {
+    align-items: flex-end;
+  }
+
+  .sidebar-root.side-right .pin-button.active::before,
+  .sidebar-root.side-right .settings-button.active::before {
+    left: auto;
+    right: -8px;
+    border-radius: 2px 0 0 2px;
+  }
+
+  .sidebar-root.side-right .resize-handle {
+    right: auto;
+    left: 0;
+  }
+
+  .sidebar-root.side-right .reload-notice {
+    left: auto;
+    right: 0;
   }
 
   .sidebar-root.hidden {
@@ -796,6 +838,41 @@ $browser-sidebar-danger-bg: var(--bs-danger-bg);
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
+  }
+
+  // Sidebar position: two-option segmented control (Left / Right).
+  .settings-side-group {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .settings-side-option {
+    padding: 7px 10px;
+    border: 1px solid $browser-sidebar-border;
+    border-radius: 8px;
+    background: $browser-sidebar-bg-sunken;
+    color: $browser-sidebar-text-soft;
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    transition: border-color 0.15s ease, color 0.15s ease;
+  }
+
+  .settings-side-option:hover {
+    border-color: $browser-sidebar-border-hover;
+    color: $browser-sidebar-text;
+  }
+
+  .settings-side-option:focus-visible {
+    outline: 2px solid $browser-sidebar-accent;
+    outline-offset: 2px;
+  }
+
+  .settings-side-option.selected {
+    border-color: $browser-sidebar-accent;
+    box-shadow: 0 0 0 1px $browser-sidebar-accent;
+    color: $browser-sidebar-text;
   }
 
   .settings-width-control {

@@ -8,7 +8,13 @@ import {
   reindexPins
 } from '../lib/pin-utils';
 import { browserSidebarRuntimeAlive, browserSidebarSafeSendMessage } from './runtimeGuard';
-import { FRAME_AUDIO_MESSAGE_TYPE, type Pin, type PinFormState, type Settings } from '../lib/types';
+import {
+  FRAME_AUDIO_MESSAGE_TYPE,
+  type Pin,
+  type PinFormState,
+  type Settings,
+  type SidebarSide
+} from '../lib/types';
 import { resolveThemeId, type ThemeId } from '../lib/themes';
 import { IconStrip } from './components/IconStrip';
 import { AppPanel } from './components/AppPanel';
@@ -478,6 +484,17 @@ export function SidebarApp({
     },
     [panelWidth, pins, saveAndBroadcast, settings]
   );
+
+  /** Docks the sidebar to the given window edge here, then persists and syncs it to every tab. */
+  const changeSide = useCallback(
+    (side: SidebarSide) => {
+      setSettings((prev) => ({ ...prev, side }));
+      void saveAndBroadcast(pins, { ...settings, side }, panelWidth);
+    },
+    [panelWidth, pins, saveAndBroadcast, settings]
+  );
+
+  const rightDocked = settings.side === 'right';
 
   // ---------------------------------------------------------------------
   // Embed verification + failure handling
@@ -1383,7 +1400,10 @@ export function SidebarApp({
         // Pointer deltas arrive in page CSS px (scaled by browser zoom);
         // panelWidth renders 1:1 in physical px (root counter-scale), so
         // multiply by the zoom factor to keep the edge tracking the cursor.
-        const delta = (moveEvent.clientX - startX) * zoomFactorRef.current;
+        // A right-docked panel's handle is on its left edge: dragging left widens it.
+        const delta =
+          (rightDocked ? startX - moveEvent.clientX : moveEvent.clientX - startX) *
+          zoomFactorRef.current;
         currentWidth = browserSidebarClamp(
           Math.round(startWidth + delta),
           BROWSER_SIDEBAR_DEFAULTS.PANEL_MIN_WIDTH,
@@ -1429,7 +1449,7 @@ export function SidebarApp({
       handle.addEventListener('pointerup', onEnd);
       handle.addEventListener('pointercancel', onEnd);
     },
-    [commitPanelWidth, panelWidth]
+    [commitPanelWidth, panelWidth, rightDocked]
   );
 
   // ---------------------------------------------------------------------
@@ -1496,11 +1516,11 @@ export function SidebarApp({
   }, []);
 
   useEffect(() => {
-    applyLayoutClasses(sidebarHidden, panelOpen, settingsOpen);
+    applyLayoutClasses(sidebarHidden, panelOpen, settingsOpen, rightDocked ? 'right' : 'left');
     // Fixed elements depend on the page-shift classes applied above; re-sweep
     // after the class flip so they pick up the new shift variable.
     refreshFixedElementShift();
-  }, [panelOpen, settingsOpen, sidebarHidden]);
+  }, [panelOpen, settingsOpen, sidebarHidden, rightDocked]);
 
   /**
    * Overlay mode: a click on the page outside the sidebar closes the open
@@ -1821,7 +1841,7 @@ export function SidebarApp({
     <div
       ref={rootRef}
       data-theme={resolveThemeId(settings.theme)}
-      className={`sidebar-root${sidebarHidden ? ' hidden' : ''}${resizeDragging || sliderResizing ? ' resizing' : ''}`}
+      className={`sidebar-root${rightDocked ? ' side-right' : ''}${sidebarHidden ? ' hidden' : ''}${resizeDragging || sliderResizing ? ' resizing' : ''}`}
     >
       {runtimeDead && (
         <div className="reload-notice" role="status">
@@ -1888,6 +1908,7 @@ export function SidebarApp({
         pins={pins}
         panelWidth={panelWidth}
         theme={resolveThemeId(settings.theme)}
+        side={rightDocked ? 'right' : 'left'}
         editingPinId={editingPinId}
         pinForm={pinForm}
         onClose={() => setSettingsOpen(false)}
@@ -1938,6 +1959,7 @@ export function SidebarApp({
           commitPanelWidth(width);
         }}
         onThemeChange={changeTheme}
+        onSideChange={changeSide}
         onReset={() => void handleReset()}
       />
     </div>

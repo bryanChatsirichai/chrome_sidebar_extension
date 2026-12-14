@@ -3,7 +3,7 @@
 [![Release](https://img.shields.io/github/v/release/bryanChatsirichai/chrome_operaGX_sidebar_extension?label=download)](https://github.com/bryanChatsirichai/chrome_operaGX_sidebar_extension/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](#license)
 
-A Chrome extension that adds a sidebar to every website: a slim icon strip on the left, and a panel that opens your pinned web apps (Messenger, Discord, ChatGPT, or any site) beside the page you're on.
+A Chrome extension that adds a sidebar to every website: a slim icon strip on the left (or right) edge, and a panel that opens your pinned web apps (Messenger, Discord, ChatGPT, or any site) beside the page you're on.
 
 ## Features
 
@@ -13,6 +13,7 @@ A Chrome extension that adds a sidebar to every website: a slim icon strip on th
 - **Resizable panel**, width synced across tabs.
 - **Stays out of the way:** the page shifts clear of the strip, scrolling an app never scrolls the page, and the sidebar ignores page zoom.
 - **One-click pinning** of the current page; edit, reorder and delete in settings.
+- **Left or right side:** dock the sidebar to either edge of the window; the panel opens toward the page.
 - **Six themes:** Crimson (default), Ultraviolet, Rose Quartz, Ocean, Toxic, Light.
 - **Synced** pins and settings across your Chrome profile.
 
@@ -21,7 +22,7 @@ A Chrome extension that adds a sidebar to every website: a slim icon strip on th
 1. Download **browser-sidebar-vX.Y.Z.zip** from [Releases](https://github.com/bryanChatsirichai/chrome_operaGX_sidebar_extension/releases/latest) and **extract it** (Chrome can't load the ZIP).
 2. Open `chrome://extensions` and turn on **Developer mode**.
 3. Click **Load unpacked** and select **the folder that directly contains `manifest.json`**.
-4. Visit any website; the strip appears on the left.
+4. Visit any website; the strip appears on the left. To move it to the right, choose **Settings → Sidebar position → Right**.
 
 **To update:** extract the new ZIP over the old folder, click **Reload** on the extension card, then refresh open tabs. Pins and settings are kept.
 
@@ -31,11 +32,11 @@ A Chrome extension that adds a sidebar to every website: a slim icon strip on th
 |-----|---------|
 | Open / close an app | Click its icon. The panel also closes on ✕, a click on the page, or switching tabs |
 | Refresh an app | Refresh button in the panel header |
-| Resize the panel | Drag its right edge, or the slider in settings |
+| Resize the panel | Drag its outer edge (the one facing the page), or the slider in settings |
 | Hide / show the sidebar on all tabs | Click the extension's toolbar icon |
-| Settings | Gear at the bottom of the strip: theme, **Pin current page**, add / edit (✎) / delete (✕) / drag to reorder, width, **Reset to defaults** |
+| Settings | Gear at the bottom of the strip: theme, sidebar position (left / right), **Pin current page**, add / edit (✎) / delete (✕) / drag to reorder, width, **Reset to defaults** |
 
-The options page (right-click the toolbar icon → **Options**) manages pins and width, but has no theme picker.
+The options page (right-click the toolbar icon → **Options**) manages pins and width, but has no theme or position picker.
 
 ## Troubleshooting
 

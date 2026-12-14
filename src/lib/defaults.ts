@@ -67,7 +67,8 @@ export const BROWSER_SIDEBAR_DEFAULTS = {
 
   DEFAULT_SETTINGS: {
     panelWidth: DEFAULT_PANEL_WIDTH,
-    theme: DEFAULT_THEME_ID
+    theme: DEFAULT_THEME_ID,
+    side: 'left'
   } satisfies Settings
 } as const;
 

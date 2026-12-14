@@ -20,11 +20,16 @@ export interface FrameAudioMessage {
   audible: boolean;
 }
 
+/** Browser window edge the sidebar docks to; the panel opens toward the page. */
+export type SidebarSide = 'left' | 'right';
+
 /** User-configurable sidebar preferences. */
 export interface Settings {
   panelWidth: number;
   /** Appearance preset; storage reads normalize it through `resolveThemeId`. */
   theme: ThemeId;
+  /** Missing on installs from before this setting; any value but 'right' means left. */
+  side: SidebarSide;
 }
 
 /** Full persisted extension state in chrome.storage.sync. */

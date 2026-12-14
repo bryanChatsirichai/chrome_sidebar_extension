@@ -21,10 +21,10 @@ For engineers changing the extension. Read sections 1–3 first, then the sectio
 
 A **Chrome Manifest V3 extension** that injects a sidebar into every `http(s)` page of a normal browser window:
 
-- a **48px icon strip** on the left, which shifts the page right;
+- a **48px icon strip** on the left (or, with `settings.side = 'right'`, the right) window edge, which shifts the page away from it;
 - a **panel** (300–1000px, default 600) that **overlays** the page and shows the clicked pin in an `<iframe>`;
 - an **in-panel fallback** (**Open in new tab** / **Repair & retry**) when a site can't be embedded;
-- **inline settings**: theme, pins, panel width, reset.
+- **inline settings**: theme, sidebar position, pins, panel width, reset.
 
 **Why an iframe?** Native browser sidebars use real top-level browsing contexts, where `X-Frame-Options` and CSP `frame-ancestors` don't apply. Extensions can't create one beside a page, so the panel is an iframe: exactly the context sites like X, Instagram and Discord block. **Most of this codebase exists to undo those blocks for pinned domains only, and to detect reliably when that fails.**
 
@@ -141,6 +141,7 @@ interface Pin {
 interface Settings {
   panelWidth: number; // 300–1000, default 600
   theme: ThemeId;     // 'crimson' | 'ultraviolet' | 'rose-quartz' | 'ocean' | 'toxic' | 'light'
+  side: SidebarSide;  // 'left' (default) | 'right'; missing on older installs, read as left
 }
 ```
 
@@ -149,6 +150,7 @@ All keys live in **`chrome.storage.sync`**, so they follow the user across devic
 - **Panel-open state is per-tab React state** and is never persisted. Session storage is unused; the worker only deletes the stale keys `gxPanelOpen` / `gxPanelPinId` at start.
 - **Defaults** (`lib/defaults.ts`): pins for Messenger, Instagram, X, Reddit, Discord, ChatGPT, Claude; `STRIP_WIDTH` 48; panel 300 / 1000 / 600; `IFRAME_LOAD_TIMEOUT_MS` 15000.
 - **Defaults are seeded only on first install** (no `pins` key) or by **Reset to defaults**. Existing users never receive new default pins.
+- **Side:** anything but `'right'` (including a missing value) is treated as left.
 - **Theme:** `resolveThemeId()` maps any unknown stored value, including the old `dark` and `gx-red`, to `crimson`.
 
 ### Permissions
@@ -207,18 +209,19 @@ Each preset is a `[data-theme='<id>']` block of CSS custom properties in `sideba
 `html { margin-left }` doesn't move viewport-anchored elements (`position: fixed`, or `absolute` against the initial containing block, e.g. YouTube's `ytd-app`). `fixedShift.ts` handles those:
 
 - Elements whose left edge is under the strip get `translate: var(--browser-sidebar-shift)` (the standalone property, so the site's `transform` is untouched); full-viewport-width bars also get a reduced `width`. Originals are saved for release; descendants of a managed element are skipped.
+- **Right-docked** (`html.browser-sidebar-right`, page shift via `margin-right`): mirrored. Elements whose right edge (measured against `clientWidth`, i.e. left of the page scrollbar, where the strip also sits) is under the strip get `translate: calc(shift * -1)`; full-width bars only get the reduced `width`.
 - **Only `translate` is transitioned.** A width transition breaks site-managed bars' own measure/set loops.
 - **Sweep strategy:** `refreshFixedElementShift()` does a full release-and-reapply and runs **only on explicit state changes** (layout class flip, committed width, zoom). DOM mutations go through a `MutationObserver` debounced 250ms that updates incrementally.
 
 ### 5.4 Zoom compensation and resize
 
-**Zoom.** Ctrl +/- would scale the in-page sidebar, so it is counter-scaled to stay a constant physical size. The zoom comes from the background (`getZoomFactor` at mount, `pageZoomChanged` on change), since content scripts can't call `chrome.tabs`. `setSidebarZoomFactor()` applies `scale(1/zoom)` to `.sidebar-root` and sets the page-side strip width to `48 / zoom` CSS px. At 100% the transform is removed entirely, because a transform creates a containing block for fixed children.
+**Zoom.** Ctrl +/- would scale the in-page sidebar, so it is counter-scaled to stay a constant physical size. The zoom comes from the background (`getZoomFactor` at mount, `pageZoomChanged` on change), since content scripts can't call `chrome.tabs`. `setSidebarZoomFactor()` applies `scale(1/zoom)` to `.sidebar-root` and sets the page-side strip width to `48 / zoom` CSS px. At 100% the transform is removed entirely, because a transform creates a containing block for fixed children. `transform-origin` (stylesheet) is the docked edge's top corner, so a right-docked root stays flush right when scaled.
 
 **Resize** (handle drag and settings slider share one design):
 
 - **Pointer capture** on the handle, not document listeners: cross-origin iframes swallow document mouse events.
 - **The iframe is width-locked during the gesture** (and `pointer-events: none`), so the embed reflows **once, on release**. Per-frame reflow made heavy embeds such as chatgpt.com jank and crash.
-- Live updates write only the CSS variable, rAF-throttled; React state is untouched. Pointer deltas are multiplied by the zoom factor.
+- Live updates write only the CSS variable, rAF-throttled; React state is untouched. Pointer deltas are multiplied by the zoom factor, and negated when right-docked (the handle is on the panel's left edge).
 - **`commitPanelWidth()` runs once at gesture end**: React state, storage, `broadcastPinsUpdated`.
 - A `storage.onChanged` listener applies width changes from elsewhere, ignored while a local gesture is live (`widthGestureActiveRef`).
 

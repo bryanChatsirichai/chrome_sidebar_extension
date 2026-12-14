@@ -2,13 +2,19 @@ import { useEffect, useRef, useState } from 'react';
 import { BROWSER_SIDEBAR_DEFAULTS } from '../../lib/defaults';
 import { getCurrentPagePinDefaults, resolveIconUrl } from '../../lib/pin-utils';
 import { THEME_PRESETS, type ThemeId } from '../../lib/themes';
-import type { Pin, PinFormState } from '../../lib/types';
+import type { Pin, PinFormState, SidebarSide } from '../../lib/types';
+
+const SIDE_OPTIONS: { id: SidebarSide; name: string }[] = [
+  { id: 'left', name: 'Left' },
+  { id: 'right', name: 'Right' }
+];
 
 interface SettingsPanelProps {
   open: boolean;
   pins: Pin[];
   panelWidth: number;
   theme: ThemeId;
+  side: SidebarSide;
   editingPinId: string | null;
   pinForm: PinFormState;
   onClose: () => void;
@@ -28,6 +34,8 @@ interface SettingsPanelProps {
   onPanelWidthCommit: (width: number) => void;
   /** Applies and persists an appearance preset (all tabs follow). */
   onThemeChange: (theme: ThemeId) => void;
+  /** Docks the sidebar to the left or right window edge (all tabs follow). */
+  onSideChange: (side: SidebarSide) => void;
   onReset: () => void;
 }
 
@@ -40,6 +48,7 @@ export function SettingsPanel({
   pins,
   panelWidth,
   theme,
+  side,
   editingPinId,
   pinForm,
   onClose,
@@ -56,6 +65,7 @@ export function SettingsPanel({
   onPanelWidthChange,
   onPanelWidthCommit,
   onThemeChange,
+  onSideChange,
   onReset
 }: SettingsPanelProps) {
   const addFormRef = useRef<HTMLDivElement>(null);
@@ -105,6 +115,24 @@ export function SettingsPanel({
                   <span className="settings-theme-swatch-accent" />
                 </span>
                 <span className="settings-theme-name">{preset.name}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="settings-section">
+          <h3 className="settings-heading">Sidebar position</h3>
+          <div className="settings-side-group" role="radiogroup" aria-label="Sidebar position">
+            {SIDE_OPTIONS.map((option) => (
+              <button
+                key={option.id}
+                type="button"
+                role="radio"
+                aria-checked={option.id === side}
+                className={`settings-side-option${option.id === side ? ' selected' : ''}`}
+                onClick={() => onSideChange(option.id)}
+              >
+                {option.name}
               </button>
             ))}
           </div>

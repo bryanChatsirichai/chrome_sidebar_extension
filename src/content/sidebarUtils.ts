@@ -1,5 +1,5 @@
 import { BROWSER_SIDEBAR_DEFAULTS, browserSidebarGetDefaultStorageData } from '../lib/defaults';
-import type { Pin, Settings } from '../lib/types';
+import type { Pin, Settings, SidebarSide } from '../lib/types';
 import pageShiftStyles from './page-shift.module.scss?inline';
 
 /**
@@ -56,15 +56,18 @@ export async function loadSidebarStorage(): Promise<{
 /**
  * Sets exactly one page-shift state class on <html>:
  * `browser-sidebar-hidden`, `browser-sidebar-open` (panel or settings open),
- * or `browser-sidebar-strip-visible`.
+ * or `browser-sidebar-strip-visible`; plus `browser-sidebar-right` when the
+ * sidebar is docked to the right edge.
  */
 export function applyLayoutClasses(
   sidebarHidden: boolean,
   panelOpen: boolean,
-  settingsOpen: boolean
+  settingsOpen: boolean,
+  side: SidebarSide
 ): void {
   const html = document.documentElement;
   html.classList.remove('browser-sidebar-strip-visible', 'browser-sidebar-open', 'browser-sidebar-hidden');
+  html.classList.toggle('browser-sidebar-right', side === 'right');
 
   if (sidebarHidden) {
     html.classList.add('browser-sidebar-hidden');
@@ -107,10 +110,10 @@ export function setSidebarZoomFactor(z: number, rootEl: HTMLElement | null): voi
       // Keep the 100% path DOM-identical to the pre-zoom-compensation build
       // (transform would also create a containing block for fixed children).
       rootEl.style.transform = '';
-      rootEl.style.transformOrigin = '';
       rootEl.style.height = '';
     } else {
-      rootEl.style.transformOrigin = '0 0';
+      // transform-origin comes from the stylesheet: the docked edge's top
+      // corner, so the counter-scaled root stays flush with its window edge.
       rootEl.style.transform = `scale(${1 / safe})`;
       rootEl.style.height = `calc(100vh * ${safe})`;
     }
@@ -160,7 +163,7 @@ export function setPanelWidthCss(panelWidth: number, rootEl: HTMLElement | null)
 }
 
 /**
- * Toggles the page-level flag that disables the margin-left transition on the
+ * Toggles the page-level flag that disables the page-margin transition on the
  * host page while a live resize is in progress, so the shifted page tracks the
  * cursor exactly instead of rubber-banding behind a 0.2s transition.
  */

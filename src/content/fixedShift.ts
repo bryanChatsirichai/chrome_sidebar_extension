@@ -36,6 +36,11 @@ import { getSidebarZoomFactor } from './sidebarUtils';
  *    re-capturing widths every debounce tick makes site JS react to our
  *    writes, which re-triggers the observer in a visible resize loop.
  *
+ * Right-docked sidebar (`html.browser-sidebar-right`): mirrored. Elements
+ * whose right edge reaches under the strip get `translate: calc(shift * -1)`;
+ * full-viewport-width bars only get the width reduction, which already pulls
+ * their right edge clear while their left edge stays at the window edge.
+ *
  * Known limitations (inherent to the approach):
  *  - Elements inside same-origin iframes / site shadow roots are not reached.
  *  - Fixed elements entirely to the right of the sidebar are left alone, as
@@ -82,6 +87,20 @@ function currentShiftPx(): number {
     return BROWSER_SIDEBAR_DEFAULTS.STRIP_WIDTH / getSidebarZoomFactor();
   }
   return 0;
+}
+
+function isRightDocked(): boolean {
+  return document.documentElement.classList.contains('browser-sidebar-right');
+}
+
+/** True when the element's box does not reach under the strip. The right
+ *  edge is measured against clientWidth: fixed elements are laid out inside
+ *  the viewport minus its scrollbar, which is where the strip sits too. */
+function isClearOfSidebar(rect: DOMRect, shift: number): boolean {
+  if (isRightDocked()) {
+    return rect.right <= document.documentElement.clientWidth - shift + 0.5;
+  }
+  return rect.left >= shift - 0.5;
 }
 
 function isSidebarHostSubtree(el: Element): boolean {
@@ -164,9 +183,14 @@ function removeOverride(el: Element): void {
 function applyOverride(el: Element, fullWidth: boolean, computedWidth: string): void {
   const style = (el as HTMLElement).style;
   savedInline.set(el, { translate: style.translate, width: style.width });
-  const wantedTranslate = `var(${SHIFT_VAR})`;
-  if (style.translate !== wantedTranslate) {
-    style.translate = wantedTranslate;
+  const right = isRightDocked();
+  // Right-docked full-width bars keep their left edge: the width cut alone
+  // clears the strip.
+  if (!(right && fullWidth)) {
+    const wantedTranslate = right ? `calc(var(${SHIFT_VAR}) * -1)` : `var(${SHIFT_VAR})`;
+    if (style.translate !== wantedTranslate) {
+      style.translate = wantedTranslate;
+    }
   }
   if (fullWidth) {
     const wantedWidth = `calc(${computedWidth} - var(${SHIFT_VAR}))`;
@@ -199,8 +223,7 @@ function releaseRedundantDescendants(el: Element, shift: number): void {
     if (!savedInline.has(desc)) {
       continue;
     }
-    const rect = desc.getBoundingClientRect();
-    if (rect.left >= shift - 0.5) {
+    if (isClearOfSidebar(desc.getBoundingClientRect(), shift)) {
       removeOverride(desc);
     }
   }
@@ -226,7 +249,7 @@ function checkElement(el: Element, shift: number): void {
   if (rect.width <= 0 || rect.height <= 0) {
     return;
   }
-  if (rect.left >= shift - 0.5) {
+  if (isClearOfSidebar(rect, shift)) {
     return; // already clear of the sidebar
   }
   const fullWidth = rect.width >= window.innerWidth - FULL_WIDTH_TOLERANCE_PX;
