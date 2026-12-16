@@ -1,14 +1,13 @@
 # ============================================================================
-# Agentic PR Reviewer — CALLER WORKFLOW TEMPLATE
+# Agentic PR Reviewer — reviews this repo's PRs
 # ============================================================================
-# Copy to <target-repo>/.github/workflows/pr-review.yml.
+# Calls pr-review-reusable.yml in the reviewer repo, which does the review.
+# This file is a copy of that repo's caller template: changes to the template
+# do not reach it, so copy them over by hand.
 # Setup guide: https://github.com/bryanChatsirichai/github_agentic_pr_reviewer/blob/main/docs/multi-repo-integration.md
 #
-#   Repo owner: use as-is.
-#   Fork users: change the `uses:` owner below to your fork.
-#
-# The PR that adds this file triggers its own review — `pull_request` runs
-# the workflow file from the PR, so it need not be on the default branch.
+# `pull_request` runs this file from the PR's branch, so a PR that changes it
+# is reviewed with the changed version.
 # ============================================================================
 
 name: pr-review
@@ -49,7 +48,6 @@ jobs:
     secrets:
       LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
 
-    # Fork users: replace the owner in this path with your GitHub user name.
     # Fetches the reusable workflow YAML from the reviewer repo and runs it
     # here, in this repo's context (this repo's token, PR event and Actions
     # minutes). Nothing runs in the reviewer repo. That workflow then checks out
